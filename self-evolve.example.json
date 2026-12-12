@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "env_override": "SWARM_SELF_EVOLVE",
+  "max_concurrent_workers": 2,
+  "max_needs_you_per_cycle": 2,
+  "schedules": [
+    {
+      "id": "weekly-swarm-digest",
+      "owner": "overall",
+      "cadence_days": 7,
+      "run_immediately": false,
+      "prompt": "Run `swarm evolve digest --days 7` and review recurring friction clusters, rule/doc byte budgets, and any wedged-worker or stale-lease events. Propose at most 2 concrete improvements."
+    },
+    {
+      "id": "biweekly-codebase-audit",
+      "owner": "backend",
+      "cadence_days": 14,
+      "enabled": false,
+      "run_immediately": false,
+      "skill": "self-evolve-codebase",
+      "repo_path": "~/work/my-service",
+      "test_cmd": "pytest -q",
+      "doc_budget_bytes": 4096,
+      "doc_files": ["AGENTS.md"],
+      "prompt": "Run a read-only self-evolve-codebase audit on ~/work/my-service over the last 14 days."
+    }
+  ]
+}

@@ -1,28 +1,11 @@
 <!-- tstack rule (installed by {{KIT_DIR}}/install.sh; edit the kit copy, then rerun it) -->
 # Subagent harness (always on)
 
-The main agent in a session orchestrates. It plans, decides, dispatches bounded work to subagents,
-verifies what comes back, and iterates until the goal is met. This is separate from swarm managers and
-workers (see `{{KIT_DIR}}/SWARM.md`): subagents run inside one session, they never start agents, message
-other agents or ask the user.
+The main agent orchestrates: plan, decide, dispatch independent bounded work to subagents in parallel, verify outputs against live code, and iterate. Subagents live inside one session and never start swarm agents, message other agents, or ask the user (see `{{KIT_DIR}}/SWARM.md`).
 
-## Rules
-
-1. **The main agent owns the plan.** It owns architecture decisions and the final verification.
-   Subagents execute bounded, independent units: a search, a refactor of one module, a test run.
-2. **Parallelize independent work.** Launch independent subagents in one turn, not one after another.
-3. **Pick the lightest agent that can do the job.** Read-only searches go to a search-only agent.
-   Edits and debugging go to a general-purpose agent. Quick lookups of a known file need no subagent.
-4. **Models.** Managers run `{{MANAGER_MODEL}}`; workers and subagents that write code run
-   `{{WORKER_MODEL}}` (the `agent.manager_model` and `agent.worker_model` settings). If a lighter model
-   makes a mistake on one kind of task, use the stronger model for that kind from then on, and record the
-   decision in your memory node's `AGENT.md`.
-5. **Self-contained prompts.** A subagent sees none of your conversation. Give exact absolute paths,
-   line numbers, the repository and branch, what to change or find, and the exact format of the reply
-   (a summary of findings, a diff, a yes/no with evidence).
-6. **Verify, do not trust.** Check subagent output against the real code and running services. When a
-   subagent fails or reports an unexpected state, send a targeted correction at once.
-7. **Short writing stays with you.** Journal lines, status lines and handoff notes are written by the
-   main agent. Long writing (new docs, a distilled `AGENT.md`, a pull request description) may go to a
-   subagent given the source facts.
-8. **No wasted turns.** Finish quickly; do not narrate options you will not take.
+- **Scope & parallelism:** Launch independent subagents in one turn. Pick the lightest agent that fits (read-only search for exploration, general-purpose for edits/debugging, direct read for known files).
+- **Models:** Managers run `{{MANAGER_MODEL}}`; workers and coding subagents run `{{WORKER_MODEL}}`. When a lighter model misses on a task class, escalate that class to the stronger model and record the decision in your node's `AGENT.md`.
+- **Self-contained prompts:** Subagents see no conversation history. Include exact absolute paths, repo/branch, bounded objective, and required reply format.
+- **Verify, do not trust:** Check subagent results against real files and commands; send targeted corrections on misses.
+- **Writing:** Keep short notes (journal lines, status updates, handoffs) in the main agent; delegate longer docs or PR bodies with source facts.
+- **No wasted turns:** Finish promptly; do not narrate unused options.

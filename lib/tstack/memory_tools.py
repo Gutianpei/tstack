@@ -1,9 +1,10 @@
-"""Tools that keep a tstack memory repo small and lossless.
+"""Tools that keep a tstack memory repo small, lossless, and searchable.
 
     swarm memory check [NODE ... | all] [--idle] [--rewrite]    size and format policy per node
     swarm memory archive agent NODE ... [--reason TEXT]          copy the committed AGENT.md to AGENT.archive.md
     swarm memory archive journals [NODE ... | all] [--apply]     move old journal entries to journal.archive.md
     swarm memory backup [--backend disk|s3] [--dest ...]         bundle the repo into the upkeep backend
+    swarm memory sync|status|search|show|export|snapshot ...     portable SQLite + FTS5 memory.db
 
 The memory repo is found from --root, else the git repo around the current folder when it has a
 `nodes/` folder, else `memory_dir` in the settings file. Nothing here ever deletes text: archives only grow
@@ -17,6 +18,7 @@ import argparse
 import datetime as dt
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -24,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import config
+from . import config, memory_db
 from .util import SwarmError, write_atomic
 
 AGENT_LIMIT = 12 * 1024
@@ -365,8 +367,37 @@ def guard() -> int:
 # --- command table -----------------------------------------------------------------------------------
 
 
+def cmd_memory_db(args: argparse.Namespace) -> int:
+    values = config.load(required=False)
+    mem_cfg = config.section("memory", values)
+    data_dir = config.data_dir(values)
+    memory_dir = config.path("memory_dir", values)
+    workspace = config.path("workspace", values)
+    db_override = str(mem_cfg.get("db_path") or "").strip()
+    default_db = Path(db_override).expanduser() if db_override else data_dir / "memory.db"
+    rules_raw = list(mem_cfg.get("rules_dirs") or ["~/.claude/rules", "~/.cursor/rules"])
+    ws_cursor_rules = workspace / ".cursor" / "rules"
+    default_rules = [Path(str(r)).expanduser() for r in rules_raw]
+    if ws_cursor_rules.is_dir() and ws_cursor_rules not in default_rules:
+        default_rules.append(ws_cursor_rules)
+    default_claude = Path(str(mem_cfg.get("claude_transcripts_dir") or "~/.claude/projects")).expanduser()
+    default_cursor = Path(str(mem_cfg.get("cursor_transcripts_dir") or "~/.cursor/projects")).expanduser()
+    try:
+        return memory_db.dispatch_cli(
+            args,
+            default_db=default_db,
+            default_memory=memory_dir,
+            default_data=data_dir,
+            default_rules=default_rules,
+            default_claude=default_claude,
+            default_cursor=default_cursor,
+        )
+    except (memory_db.MemoryDBError, sqlite3.Error, OSError) as error:
+        raise SwarmError(str(error)) from None
+
+
 def register(sub: argparse._SubParsersAction) -> None:
-    p = sub.add_parser("memory", help="check and archive memory nodes, back up the memory repo",
+    p = sub.add_parser("memory", help="check, archive, back up, and search memory (memory.db)",
                        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     acts = p.add_subparsers(dest="action", metavar="<action>")
     acts.required = True
@@ -393,6 +424,12 @@ def register(sub: argparse._SubParsersAction) -> None:
     a.add_argument("--dest", help="override the backend location")
     a.add_argument("--root", help=root_help)
     a.set_defaults(run=cmd_backup)
+
+    memory_db.add_memory_subcommands(acts)
+    for name in ("sync", "status", "search", "show", "export", "snapshot"):
+        sub_parser = acts.choices.get(name)
+        if sub_parser is not None:
+            sub_parser.set_defaults(run=cmd_memory_db)
 
 
 if __name__ == "__main__":

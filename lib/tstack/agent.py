@@ -22,8 +22,12 @@ def model_for(role: str, values: Optional[Dict[str, Any]] = None) -> str:
     return str(settings(values).get(f"{role}_model") or "")
 
 
-def start_args(name: str, model: str, prompt: str, values: Optional[Dict[str, Any]] = None) -> List[str]:
-    """Arguments after `--` in `herdr agent start ... -- <args>`."""
+def start_args(name: str, model: str, prompt: Optional[str] = None, values: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Arguments after `--` in `herdr agent start ... -- <args>`.
+
+    Omitting `prompt` (or passing empty string) supports promptless two-step startup:
+    `herdr agent start` launches the idle session, then `herdr agent prompt` delivers the brief.
+    """
     agent = settings(values)
     args: List[str] = []
     if agent.get("model_flag") and model:
@@ -31,7 +35,9 @@ def start_args(name: str, model: str, prompt: str, values: Optional[Dict[str, An
     if agent.get("name_flag"):
         args += [str(agent["name_flag"]), name]
     args += [str(item) for item in agent.get("extra_args") or []]
-    return args + [prompt]
+    if prompt:
+        args.append(prompt)
+    return args
 
 
 def kind(values: Optional[Dict[str, Any]] = None) -> str:

@@ -65,14 +65,15 @@ DEFAULTS: Dict[str, Any] = {
         "disk_min_free_gb": 20,            # `swarm disk` warns below this
         "disk_paths": [],                  # extra paths for `swarm disk`
     },
-    # The routine loop and the night runner (lib/tstack/routine.py, night.py; docs/routine.md).
+    # The routine / daemon loop and the night runner (lib/tstack/routine.py, night.py; docs/routine.md).
     "routine": {
         "backend": "auto",               # how loops run in the background: auto (tmux if found), tmux, nohup
         "session": "tstack-routine",     # tmux session / pid-file name of the loop
         "interval_seconds": 60,          # one pass this often
-        "morning_restart": "06:00",      # restart every manager daily at HH:MM; "" turns it off
-        "context_restart_percent": 60,   # restart a manager whose context use reaches this; 0 turns it off
-        "check_every_minutes": 10,       # context check, scheduled prompts and disk alert this often
+        "morning_restart": False,        # False or "" disables; "HH:MM" restarts every manager daily
+        "restart_at": 80,                # restart a manager whose context use reaches this; 0 turns it off
+        "early_restart_at": 85,          # restart once a turn ends (no quiet wait) at this context use; 0 off
+        "check_every_minutes": 10,       # context check, lease probe, transcript monitor, scheduled prompts
         "quiet_minutes": 10,             # a due restart waits until the screen has been still this long
         "context_source": "auto",        # screen (agent.context_regex), transcript, or auto (screen, then transcript)
         "transcript_dir": "~/.claude/projects",  # Claude Code session transcripts, read for context use
@@ -81,7 +82,12 @@ DEFAULTS: Dict[str, Any] = {
         "question_regex": r"Enter to select|Esc to cancel|Do you want to (proceed|make this edit|create)",
         "say_wait_minutes": 10,          # how long a routine message waits for a busy agent
         "herdr_notices": True,           # task pop-ups and sidebar labels
-        "pilot_log": True,               # after the morning restart, ask the overall manager for the row
+        "pilot_log": False,              # ask the overall manager for a pilot-log row after morning restart
+        "db_maintenance": True,          # hourly WAL checkpoint, nightly integrity check + backup, probes
+        "memory_sync": True,             # hourly incremental memory.db sync when memory.db exists
+        "backup_time": "03:00",          # local HH:MM for nightly swarm.db integrity check + backup
+        "backup_keep": 7,                # number of nightly swarm.db backups to keep
+        "backup_dir": "",                # "" = <data_dir>/backups/db
         "scheduled_prompts": [],         # {"agent", "message", "start_date", "every_days", "after"}
         "disk_alert": {"enabled": True, "agent": "", "every_hours": 24},  # uses server.disk_status when present
         "night": {
@@ -98,6 +104,18 @@ DEFAULTS: Dict[str, Any] = {
             "report_to": "",             # agent told about the morning report; "" overall, "none" nobody
             "cwd": "",                   # default folder for jobs; "" means workspace
         },
+    },
+    # Portable SQLite + FTS5 memory index (lib/tstack/memory_db.py; docs/memory-and-inbox.md).
+    "memory": {
+        "db_path": "",                   # "" = <data_dir>/memory.db
+        "rules_dirs": ["~/.claude/rules", "~/.cursor/rules"],
+        "claude_transcripts_dir": "~/.claude/projects",
+        "cursor_transcripts_dir": "~/.cursor/projects",
+    },
+    # Terminal inbox and target focus (lib/tstack/inbox.py; docs/memory-and-inbox.md).
+    "inbox": {
+        "just_finished_hours": 48,       # lookback window for the pull-only Just finished section
+        "aliases": {},                   # optional fallback target aliases for `swarm go`
     },
     # Slack bridge (lib/tstack/slack.py, docs/slack.md). The bot token is never stored here.
     "slack": {
@@ -137,9 +155,9 @@ DEFAULTS: Dict[str, Any] = {
 # Dotted keys that hold a path; get() returns them expanded.
 PATH_KEYS = {"workspace", "memory_dir", "data_dir", "bin_dir",
              "server.scratch_dir", "server.ckpts_dir", "server.worktree_root"}
-SECTIONS = ("agent", "swarm", "server", "routine", "slack", "upkeep")
+SECTIONS = ("agent", "swarm", "server", "routine", "memory", "inbox", "slack", "upkeep")
 # Dict values replaced whole instead of merged key by key.
-NO_MERGE = {"managers", "gpu_locks"}
+NO_MERGE = {"managers", "gpu_locks", "aliases"}
 
 # Feature modules add their own checks: VALIDATORS.append(fn), fn(settings) -> [problem, ...].
 VALIDATORS: List[Callable[[Dict[str, Any]], List[str]]] = []
@@ -177,7 +195,17 @@ def load_raw(path: Optional[Path] = None, required: bool = True) -> Dict[str, An
 
 def load(path: Optional[Path] = None, required: bool = True) -> Dict[str, Any]:
     """DEFAULTS overlaid with the settings file."""
-    return _merge(DEFAULTS, load_raw(path, required))
+    raw = load_raw(path, required)
+    merged = _merge(DEFAULTS, raw)
+    raw_routine = raw.get("routine")
+    if (
+        isinstance(raw_routine, dict)
+        and "restart_at" not in raw_routine
+        and "context_restart_percent" in raw_routine
+        and raw_routine["context_restart_percent"] is not None
+    ):
+        merged["routine"]["restart_at"] = raw_routine["context_restart_percent"]
+    return merged
 
 
 def save_raw(values: Dict[str, Any], path: Optional[Path] = None) -> None:

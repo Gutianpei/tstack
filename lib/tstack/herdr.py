@@ -101,24 +101,36 @@ def wait_free_shell(pane_id: str, seconds: float = 20) -> bool:
 
 
 def start_agent(name: str, pane: str, model: str, prompt: str) -> None:
-    """Start the configured agent CLI in a free shell pane under a herdr agent name."""
+    """Start the configured agent CLI in two steps: promptless `agent start`, then `agent prompt`.
+
+    Starting without an inline first prompt avoids herdr startup timeouts while the model runs a
+    long initial turn. Once the session is named and ready, the prompt is delivered explicitly.
+    """
     if not wait_free_shell(pane):
         raise SwarmError(f"pane {pane} has no free shell prompt; cannot start {name}")
     timeout_ms = agent.start_timeout_ms()
+    rescued = False
     try:
         call("agent", "start", name, "--kind", agent.kind(), "--pane", pane, "--timeout", str(timeout_ms),
-             "--", *agent.start_args(name, model, prompt), timeout=timeout_ms // 1000 + 30)
+             "--", *agent.start_args(name, model), timeout=timeout_ms // 1000 + 30)
     except SwarmError as error:
-        # herdr can time out while the agent is already busy with its first prompt. Name it then.
+        # herdr can time out before seeing the agent go idle. Rescue an unnamed agent in that pane.
         time.sleep(3)
         for item in agents():
             if item.get("pane_id") == pane and not item.get("name"):
                 call("agent", "rename", pane, name)
-                return
-        if agent_named(name):
-            return
-        raise SwarmError(f"{name} did not start in pane {pane}: {error}\n"
-                         f"By hand: {agent.by_hand(name, pane, model, prompt)}")
+                rescued = True
+                break
+        if not rescued and agent_named(name):
+            rescued = True
+        if not rescued:
+            raise SwarmError(f"{name} did not start in pane {pane}: {error}\n"
+                             f"By hand: {agent.by_hand(name, pane, model, prompt)}")
+    if rescued:
+        with contextlib.suppress(SwarmError):
+            call("agent", "wait", name, "--until", "idle", "--until", "done", "--timeout", "15000", timeout=30)
+    if prompt:
+        call("agent", "prompt", name, prompt)
 
 
 def prompt(name: str, text: str) -> None:

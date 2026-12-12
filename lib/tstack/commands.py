@@ -6,9 +6,13 @@ The reserved lines below are kept apart by blank lines so parallel branches merg
 
 from . import config, managers, messaging, tasks
 
+from . import db, inbox
+
 from . import server
 
 from . import night, routine
+
+from . import evolve
 
 from . import slack
 
@@ -20,10 +24,15 @@ MODULES = [
     messaging,
     config,
 
+    db,
+    inbox,
+
     server,
 
     routine,
     night,
+
+    evolve,
 
     slack,
 

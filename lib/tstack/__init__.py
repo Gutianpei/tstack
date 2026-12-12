@@ -3,4 +3,4 @@
 The `swarm` command (bin/swarm) is a thin launcher for `tstack.cli`. See docs/ARCHITECTURE.md.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

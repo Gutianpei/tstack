@@ -504,11 +504,19 @@ def claim_for_run(task: tasks.Task, by: str, pane: Optional[str], wanted: Option
             for handle in handles:
                 os.close(handle)
             raise
+    tasks._mirror_to_db(
+        "gpu.run_start",
+        lambda db_mod: db_mod.mirror_gpu_reserve(
+            tasks.find_task(task.id), chosen, by=by, kind="run", pid=os.getpid(),
+            command=command, pane=pane, root_dir=config.data_dir(values),
+        ),
+    )
     return Claim(chosen, handles, restore)
 
 
 def release_run(task_id: str, by: str, claim: Claim, code: int) -> None:
     """Remove the run files (restoring a displaced own reservation), log, then drop the locks."""
+    refreshed: Optional[tasks.Task] = None
     with state_lock():
         for index in claim.gpus:
             data, _ = read_reservation(index)
@@ -523,8 +531,16 @@ def release_run(task_id: str, by: str, claim: Claim, code: int) -> None:
             log_event("run-end", index, task_id, by, "run", exit_code=code)
         with contextlib.suppress(SwarmError, OSError, ValueError):
             note_on_task(task_id, by, None)
+            refreshed = tasks.find_task(task_id)
     for handle in claim.handles:
         os.close(handle)
+    tasks._mirror_to_db(
+        "gpu.run_end",
+        lambda db_mod: db_mod.mirror_gpu_release(
+            refreshed, claim.gpus, by=by, event_kind="gpu.run_end",
+            restored=claim.restore, root_dir=config.data_dir(),
+        ),
+    )
 
 
 def run_child(command: Sequence[str], gpus: str, handles: Sequence[int]) -> int:

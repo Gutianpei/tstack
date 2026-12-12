@@ -120,7 +120,8 @@ else:
             text = text.replace("{{" + k + "}}", v)
         return text
     plans = [(Path.home() / ".claude" / "rules" / rule.name, rule, "tstack rule") for rule in sorted((kit / "claude" / "rules").glob("*.md")) if rule.name != "storage.md"]  # storage.md: filled by `swarm storage --write-rule` (3b)
-    plans.append((Path.home() / ".claude" / "skills" / "plain-english" / "SKILL.md", kit / "claude" / "skills" / "plain-english" / "SKILL.md", "tstack skill"))
+    for extra_skill in ("plain-english", "self-evolve-codebase"):
+        plans.append((Path.home() / ".claude" / "skills" / extra_skill / "SKILL.md", kit / "claude" / "skills" / extra_skill / "SKILL.md", "tstack skill"))
     for target, source, tag in plans:
         if target.exists() and tag not in target.read_text():
             say(f"WARNING: {target} exists and is not tstack's; left alone")
@@ -146,8 +147,15 @@ else:
 # 8. herdr settings: append whole sections the user lacks
 herdr_cfg = Path(os.environ.get("HERDR_CONFIG_PATH") or Path.home() / ".config" / "herdr" / "config.toml")
 mine = herdr_cfg.read_text() if herdr_cfg.exists() else ""
+mine_lines = {l.strip() for l in mine.splitlines()}
 chunks = re.split(r"(?m)^(?=\[)", (kit / "herdr" / "config.toml").read_text())
-missing = [c for c in chunks[1:] if c.splitlines()[0].strip() not in {l.strip() for l in mine.splitlines()}]
+def has_chunk(chunk):
+    header = chunk.splitlines()[0].strip()
+    if header.startswith("[["):
+        cmd_lines = [l.strip() for l in chunk.splitlines() if l.strip().startswith("command =")]
+        return bool(cmd_lines) and all(line in mine for line in cmd_lines)
+    return header in mine_lines
+missing = [c for c in chunks[1:] if not has_chunk(c)]
 if missing:
     say(f"add herdr sections to {herdr_cfg}: {', '.join(c.splitlines()[0] for c in missing)}")
     if not dry:

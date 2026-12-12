@@ -1,4 +1,4 @@
-"""Task folders under <data_dir>/tasks: create them, move them, list them, check them.
+"""Task folders under <data_dir>/tasks: create, move, list, check, brief, friction, and metrics.
 
 A task is a folder holding task.md (front matter plus fixed sections, written by its owner) and,
 once a worker finishes, result.md (written once by the worker).
@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import json
+import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -52,16 +54,82 @@ Written once by the worker. Managers add verdicts in task.md, not here.
 - None.
 """
 
+SLUG_LIMIT = 48
+LEADING_DATE_PREFIX = re.compile(r"^(?:\d{4}-\d{2}-\d{2}(?:-|$))+")
+DOUBLED_DATE_SLUG = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}-\d{2}-\d{2}-")
+VERDICT_PREFIX = re.compile(r"^- \d{4}-\d{2}-\d{2} \d{2}:\d{2} [^:]*: ")
+RESULT_LINK = " ([result](result.md))"
+
+FRICTION_KINDS = ("tool", "rule", "hook", "auth", "other")
+BRIEF_MAX_BYTES = 8192
+
+_SECRET_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:gh[pos]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]+\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+)
+
+_NEEDS_YOU_ITEM_RE = re.compile(r"^(?:#{2,4}\s+)?(\d+)\.\s+(.*)$")
+_NEEDS_YOU_SETTLED_RE = re.compile(r"^#{2,6}\s+(?:settled|answered|dropped|closed|resolved)\b", re.IGNORECASE)
+_NEEDS_YOU_CLOSED_RE = re.compile(
+    r"^(?:nothing\s+needs\s+you|nothing\s+(?:currently\s+)?waiting\s+on\s+you|"
+    r"no\s+open\s+(?:decisions?|items?)|no\s+(?:decisions?|items?)\s+(?:currently\s+)?waiting\s+on\s+you|"
+    r"nothing\s+open|all\s+clear|\(empty\)|none)\b",
+    re.IGNORECASE,
+)
+
+_ROUTINE_LINE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] ([a-z][a-z0-9_-]*): (.*)$")
+_SAY_LINE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (\S+) to=(\S+)\b")
+
 # Feature modules add checks to `swarm check`: CHECKS.append(fn), fn() -> [problem, ...].
 CHECKS: List[Callable[[], List[str]]] = []
 
 
-# --- owners ---------------------------------------------------------------------------
+# --- fail-open SQLite mirror helper -----------------------------------------------------
+
+
+def _mirror_to_db(action: str, fn: Callable[[Any], None]) -> None:
+    """Mirror a flat-file mutation into swarm.db via importlib, fail-open."""
+    try:
+        db_mod = importlib.import_module(f"{__package__}.db")
+    except ModuleNotFoundError:
+        return
+    except Exception:
+        return
+    try:
+        fn(db_mod)
+    except Exception as error:
+        print(f"swarm: warning: swarm.db mirror failed ({action}): {error}", file=sys.stderr)
+
+
+# --- owners and slugs -------------------------------------------------------------------
 
 
 def owners(values: Optional[Dict[str, Any]] = None) -> List[str]:
     swarm = config.section("swarm", values if values is not None else config.load())
     return [str(swarm.get("overall") or "overall"), *map(str, swarm.get("managers") or {})]
+
+
+def slugify(text: str) -> str:
+    """Normalize a task slug and strip leading YYYY-MM-DD prefixes to prevent doubled dates."""
+    normalized = re.sub(r"[^a-z0-9]+", "-", str(text).casefold()).strip("-")
+    stripped = LEADING_DATE_PREFIX.sub("", normalized).strip("-")
+    return stripped[:SLUG_LIMIT].strip("-")
+
+
+def parse_stamp(value: str) -> datetime:
+    """Parse an ISO timestamp; one without an offset counts as local time."""
+    stamp = datetime.fromisoformat(value)
+    return stamp if stamp.tzinfo else stamp.astimezone()
 
 
 # --- task files -------------------------------------------------------------------------
@@ -98,15 +166,27 @@ def render(meta: Dict[str, str], sections: Dict[str, str]) -> str:
 class Task:
     def __init__(self, folder: Path):
         self.folder = folder
-        self.meta, self.sections = parse((folder / "task.md").read_text())
+        self.meta, self.sections = parse((folder / "task.md").read_text(encoding="utf-8"))
 
     @property
     def id(self) -> str:
         return self.meta.get("id", self.folder.name)
 
     @property
+    def title(self) -> str:
+        return self.meta.get("title", "")
+
+    @property
+    def owner(self) -> str:
+        return self.meta.get("owner", "")
+
+    @property
     def status(self) -> str:
         return self.meta.get("status", "open")
+
+    @property
+    def path(self) -> Path:
+        return self.folder
 
     @property
     def result(self) -> Path:
@@ -121,13 +201,13 @@ class Task:
         self.meta["updated"] = now_stamp()
 
 
-def tasks_root() -> Path:
-    return config.data_dir() / "tasks"
+def tasks_root(root_dir: Optional[Path] = None) -> Path:
+    return (root_dir if root_dir is not None else config.data_dir()) / "tasks"
 
 
-def load_tasks() -> List[Task]:
+def load_tasks(root_dir: Optional[Path] = None) -> List[Task]:
     found = []
-    root = tasks_root()
+    root = tasks_root(root_dir)
     if root.exists():
         for folder in sorted(root.iterdir()):
             if (folder / "task.md").exists():
@@ -136,8 +216,8 @@ def load_tasks() -> List[Task]:
     return found
 
 
-def find_task(query: str) -> Task:
-    tasks = load_tasks()
+def find_task(query: str, root_dir: Optional[Path] = None) -> Task:
+    tasks = load_tasks(root_dir)
     exact = [task for task in tasks if task.id == query]
     hits = exact or [task for task in tasks if query in task.id]
     if not hits:
@@ -148,9 +228,10 @@ def find_task(query: str) -> Task:
 
 
 @contextlib.contextmanager
-def locked() -> Iterator[None]:
+def locked(root_dir: Optional[Path] = None) -> Iterator[None]:
     """Serialize task edits across processes."""
-    with file_lock(config.data_dir() / ".lock"):
+    base = root_dir if root_dir is not None else config.data_dir()
+    with file_lock(base / ".lock"):
         yield
 
 
@@ -159,12 +240,356 @@ def add_verdict(task: Task, by: str, text: str) -> None:
     task.sections["Verdicts"] = (task.sections.get("Verdicts", "").rstrip("\n") + "\n" + line).strip("\n")
 
 
+def last_verdict(task: Task) -> str:
+    """Return the newest verdict line without its timestamp/author prefix or result link."""
+    lines = [line for line in task.sections.get("Verdicts", "").splitlines() if line.startswith("- ")]
+    if not lines:
+        return ""
+    text = VERDICT_PREFIX.sub("", lines[-1])
+    return text[: -len(RESULT_LINK)] if text.endswith(RESULT_LINK) else text
+
+
+# --- friction, brief, metrics -----------------------------------------------------------
+
+
+def scrub_secrets(text: str) -> str:
+    """Redact common API keys, tokens, and private key blocks before persisting logs."""
+    cleaned = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
+def friction_path(root_dir: Optional[Path] = None) -> Path:
+    return (root_dir if root_dir is not None else config.data_dir()) / "friction.jsonl"
+
+
+def read_friction(root_dir: Optional[Path] = None) -> List[Dict[str, str]]:
+    path = friction_path(root_dir)
+    if not path.is_file():
+        return []
+    entries: List[Dict[str, str]] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            entries.append({
+                "ts": str(obj.get("ts") or ""),
+                "source": str(obj.get("source") or "unknown"),
+                "kind": str(obj.get("kind") or "other"),
+                "message": str(obj.get("message") or ""),
+            })
+    return entries
+
+
+def truncate_utf8_bytes(text: str, limit: int, suffix: str = "") -> str:
+    """Truncate text so its UTF-8 byte length is at most `limit`, appending `suffix` if cut."""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    if limit <= len(suffix_bytes):
+        return suffix_bytes[:limit].decode("utf-8", errors="ignore")
+    keep = limit - len(suffix_bytes)
+    cut = raw[:keep].decode("utf-8", errors="ignore")
+    last_nl = cut.rfind("\n")
+    if last_nl > len(cut) // 2:
+        cut = cut[:last_nl]
+    return cut.rstrip() + suffix
+
+
+def summarize_needs_you(path: Path) -> str:
+    """Summarize a manager's needs-you markdown file as an item count or 'empty'."""
+    if not path.is_file():
+        return "empty"
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return "empty"
+    items: List[str] = []
+    in_fence = False
+    non_header_lines: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line:
+            continue
+        if _NEEDS_YOU_SETTLED_RE.match(line):
+            break
+        match = _NEEDS_YOU_ITEM_RE.match(line)
+        if match:
+            title = one_line(match.group(2))
+            if len(title) > 120:
+                title = title[:117].rstrip() + "..."
+            items.append(title)
+            continue
+        if not line.startswith("#") and not line.lower().startswith("updated "):
+            non_header_lines.append(line)
+    if items:
+        noun = "item" if len(items) == 1 else "items"
+        lines = [f"{len(items)} open {noun}:"]
+        for idx, title in enumerate(items[:10], start=1):
+            lines.append(f"  {idx}. {title}")
+        if len(items) > 10:
+            lines.append(f"  ... (+{len(items) - 10} more)")
+        return "\n".join(lines)
+    if not non_header_lines or all(_NEEDS_YOU_CLOSED_RE.match(line.strip("*_ ")) for line in non_header_lines):
+        return "empty"
+    first = one_line(non_header_lines[0])
+    if len(first) > 120:
+        first = first[:117].rstrip() + "..."
+    return f"1 unnumbered note: {first}"
+
+
+def build_brief(
+    manager: str,
+    root_dir: Optional[Path] = None,
+    values: Optional[Dict[str, Any]] = None,
+    max_bytes: int = BRIEF_MAX_BYTES,
+    now: Optional[datetime] = None,
+) -> str:
+    """Build a compact, bounded (<= max_bytes) UTF-8 resume packet for `manager`."""
+    cfg = values if values is not None else config.load(required=False)
+    base = root_dir if root_dir is not None else config.data_dir(cfg)
+    stamp = (now or datetime.now().astimezone()).isoformat(timespec="seconds")
+    day = stamp[:10]
+    swarm_cfg = config.section("swarm", cfg)
+    mgr_entry = (swarm_cfg.get("managers") or {}).get(manager)
+    node = str(mgr_entry.get("node") or manager) if isinstance(mgr_entry, dict) else manager
+    memory_node_path = config.path("memory_dir", cfg) / "nodes" / node
+
+    owned = [task for task in load_tasks(base) if task.owner == manager]
+    waiting_tasks = sorted(
+        (task for task in owned if task.status == "waiting-on-you"),
+        key=lambda task: task.meta.get("waiting_since") or task.meta.get("updated", ""),
+    )
+    running_tasks = sorted(
+        (task for task in owned if task.status == "running"),
+        key=lambda task: task.meta.get("updated", ""),
+    )
+    open_tasks = [task for task in owned if task.status == "open"]
+    done_today = sorted(
+        (task for task in owned if task.status == "done" and task.meta.get("updated", "")[:10] == day),
+        key=lambda task: task.meta.get("updated", ""),
+        reverse=True,
+    )
+
+    lines = [
+        f"# Swarm brief: {manager}",
+        f"- Timestamp: {stamp}",
+        f"- Manager: {manager}",
+        f"- Memory node: `{memory_node_path}`",
+        "",
+        "## Live tasks",
+    ]
+    if waiting_tasks:
+        lines.append(f"- Waiting on you ({len(waiting_tasks)}):")
+        for task in waiting_tasks:
+            lines.append(f"  - `{task.id}` — {task.title}")
+    else:
+        lines.append("- Waiting on you: 0")
+    if running_tasks:
+        lines.append(f"- Running ({len(running_tasks)}):")
+        for task in running_tasks:
+            lines.append(f"  - `{task.id}` — {task.title}")
+    else:
+        lines.append("- Running: 0")
+    lines.append(f"- Open: {len(open_tasks)}")
+    if done_today:
+        lines.append(f"- Done today ({len(done_today)}):")
+        for task in done_today[:10]:
+            lines.append(f"  - `{task.id}` — {task.title}")
+        if len(done_today) > 10:
+            lines.append(f"  - ... (+{len(done_today) - 10} more)")
+    else:
+        lines.append("- Done today: 0")
+
+    needs_you_summary = summarize_needs_you(base / "needs-you" / f"{manager}.md")
+    lines.extend(["", "## Needs you", needs_you_summary, "", "## Handoff"])
+
+    prefix = "\n".join(lines) + "\n"
+    handoff_file = base / "handoffs" / f"{manager}.md"
+    handoff_text = handoff_file.read_text(encoding="utf-8", errors="replace").strip() if handoff_file.is_file() else ""
+    if not handoff_text:
+        handoff_text = "(none)"
+
+    note = f"\n\n... [truncated to fit {max_bytes}-byte brief budget]"
+    prefix_bytes = len(prefix.encode("utf-8"))
+    if prefix_bytes >= max_bytes:
+        return truncate_utf8_bytes(prefix, max_bytes, note)
+    remaining = max_bytes - prefix_bytes
+    bounded_handoff = truncate_utf8_bytes(handoff_text, remaining, note)
+    return prefix + bounded_handoff
+
+
+def build_metrics(
+    days: int = 7,
+    root_dir: Optional[Path] = None,
+    log_dir: Optional[Path] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    """Build a deterministic Markdown metrics report over the last `days` days."""
+    base = root_dir if root_dir is not None else config.data_dir()
+    logs = log_dir if log_dir is not None else base / "logs"
+    ref_now = now or datetime.now().astimezone()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.astimezone()
+    cutoff = ref_now - timedelta(days=days)
+
+    # 1. Tasks created / done / dropped by owner + doubled-date slug count.
+    task_counts: Dict[str, Dict[str, int]] = {}
+    doubled_slugs = 0
+    for task in load_tasks(base):
+        owner = task.owner or "unknown"
+        created_in_window = False
+        try:
+            if task.meta.get("created") and parse_stamp(task.meta["created"]) >= cutoff:
+                created_in_window = True
+        except ValueError:
+            pass
+        if created_in_window:
+            bucket = task_counts.setdefault(owner, {"created": 0, "done": 0, "dropped": 0})
+            bucket["created"] += 1
+            if DOUBLED_DATE_SLUG.match(task.id):
+                doubled_slugs += 1
+        if task.status in ("done", "dropped"):
+            try:
+                if task.meta.get("updated") and parse_stamp(task.meta["updated"]) >= cutoff:
+                    bucket = task_counts.setdefault(owner, {"created": 0, "done": 0, "dropped": 0})
+                    bucket[task.status] += 1
+            except ValueError:
+                pass
+
+    # 2. Routine restarts by manager from routine.log.
+    routine_counts: Dict[str, Dict[str, int]] = {}
+    routine_log = logs / "routine.log"
+    if routine_log.is_file():
+        for line in routine_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = _ROUTINE_LINE_RE.match(line)
+            if not match:
+                continue
+            try:
+                stamp = parse_stamp(match.group(1))
+            except ValueError:
+                continue
+            if stamp < cutoff:
+                continue
+            manager, rest = match.group(2), match.group(3)
+            lower = rest.lower()
+            if "restarted" in lower and "not restarted" not in lower and "restart failed" not in lower:
+                bucket = routine_counts.setdefault(manager, {"morning": 0, "context": 0, "failed": 0})
+                if "morning" in lower:
+                    bucket["morning"] += 1
+                else:
+                    bucket["context"] += 1
+            elif any(
+                marker in lower
+                for marker in (
+                    "not restarted",
+                    "restart failed",
+                    "first prompt failed",
+                    "fresh chat did not start",
+                    "no handoff",
+                    "did not exit",
+                )
+            ):
+                bucket = routine_counts.setdefault(manager, {"morning": 0, "context": 0, "failed": 0})
+                bucket["failed"] += 1
+
+    # 3. swarm say outcomes by target from say.log.
+    say_counts: Dict[str, Dict[str, int]] = {}
+    say_log = logs / "say.log"
+    if say_log.is_file():
+        for line in say_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = _SAY_LINE_RE.match(line)
+            if not match:
+                continue
+            try:
+                stamp = parse_stamp(match.group(1))
+            except ValueError:
+                continue
+            if stamp < cutoff:
+                continue
+            outcome, target = match.group(2), match.group(3)
+            bucket = say_counts.setdefault(target, {"sent": 0, "coalesced": 0, "still-waiting": 0, "error": 0})
+            if outcome == "sent":
+                bucket["sent"] += 1
+            elif outcome == "coalesced":
+                bucket["coalesced"] += 1
+            elif outcome == "still-waiting":
+                bucket["still-waiting"] += 1
+            elif outcome in ("error", "not-sent", "no-agent"):
+                bucket["error"] += 1
+
+    # 4. Friction entries by kind from friction.jsonl.
+    friction_counts: Dict[str, int] = {}
+    for entry in read_friction(base):
+        try:
+            if not entry["ts"] or parse_stamp(entry["ts"]) < cutoff:
+                continue
+        except ValueError:
+            continue
+        kind = entry["kind"] or "other"
+        friction_counts[kind] = friction_counts.get(kind, 0) + 1
+
+    out: List[str] = [
+        f"# Swarm metrics (last {days} days)",
+        f"Window: {cutoff.strftime('%Y-%m-%d %H:%M')} to {ref_now.strftime('%Y-%m-%d %H:%M')}",
+        "",
+        "## Tasks by owner",
+    ]
+    if task_counts:
+        out.extend(["| Owner | Created | Done | Dropped |", "| --- | ---: | ---: | ---: |"])
+        for owner in sorted(task_counts):
+            row = task_counts[owner]
+            out.append(f"| {owner} | {row['created']} | {row['done']} | {row['dropped']} |")
+    else:
+        out.append("No tasks in window.")
+    out.append(f"- Doubled-date slugs created in window: {doubled_slugs}")
+
+    out.extend(["", "## Routine restarts by manager"])
+    if routine_counts:
+        out.extend(["| Manager | Morning | Context | Failed |", "| --- | ---: | ---: | ---: |"])
+        for manager in sorted(routine_counts):
+            row = routine_counts[manager]
+            out.append(f"| {manager} | {row['morning']} | {row['context']} | {row['failed']} |")
+    else:
+        out.append("No routine restarts in window.")
+
+    out.extend(["", "## swarm say by target"])
+    if say_counts:
+        out.extend(["| Target | Sent | Coalesced | Still-waiting | Error/Not-sent |", "| --- | ---: | ---: | ---: | ---: |"])
+        for target in sorted(say_counts):
+            row = say_counts[target]
+            out.append(
+                f"| {target} | {row['sent']} | {row['coalesced']} | {row['still-waiting']} | {row['error']} |"
+            )
+    else:
+        out.append("No swarm say events in window.")
+
+    out.extend(["", "## Friction entries by kind"])
+    if friction_counts:
+        out.extend(["| Kind | Count |", "| --- | ---: |"])
+        for kind, count in sorted(friction_counts.items(), key=lambda item: (-item[1], item[0])):
+            out.append(f"| {kind} | {count} |")
+    else:
+        out.append("No friction entries in window.")
+
+    return "\n".join(out)
+
+
 # --- commands ---------------------------------------------------------------------------
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     root = config.data_dir()
-    for sub in ("tasks", "handoffs", "logs", "templates"):
+    for sub in ("tasks", "handoffs", "needs-you", "logs", "templates"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     blank = {"id": "<id>", "title": "<title>", "status": "open", "owner": "<owner>",
              "created": "<now>", "updated": "<now>"}
@@ -178,31 +603,47 @@ def cmd_new(args: argparse.Namespace) -> int:
     values = config.load()
     if args.owner not in owners(values):
         raise SwarmError(f"unknown owner {args.owner}; allowed: {', '.join(owners(values))}")
-    slug = re.sub(r"[^a-z0-9]+", "-", args.slug.casefold()).strip("-")[:48].strip("-")
+    slug = slugify(args.slug)
     if not slug:
         raise SwarmError("the slug needs letters or digits")
-    with locked():
+    base_dir = config.data_dir(values)
+    with locked(base_dir):
         base = f"{today()}-{slug}"
         task_id, number = base, 2
-        while (tasks_root() / task_id).exists():
+        while (tasks_root(base_dir) / task_id).exists():
             task_id, number = f"{base}-{number}", number + 1
-        folder = tasks_root() / task_id
+        folder = tasks_root(base_dir) / task_id
         folder.mkdir(parents=True)
         stamp = now_stamp()
-        meta = {"id": task_id, "title": one_line(args.title), "status": "open", "owner": args.owner,
+        title = one_line(args.title)
+        meta = {"id": task_id, "title": title, "status": "open", "owner": args.owner,
                 "created": stamp, "updated": stamp}
         sections = dict(SECTIONS)
         request = args.request or "(not given)"
         sections["Request"] = "\n".join("> " + line for line in request.splitlines())
-        sections["Log"] = f"- {log_stamp()} {args.by or args.owner}: created"
+        by = args.by or args.owner
+        sections["Log"] = f"- {log_stamp()} {by}: created"
         (folder / "task.md").write_text(render(meta, sections))
+        created_task = Task(folder)
+    _mirror_to_db(
+        "task.new",
+        lambda db_mod: db_mod.mirror_task(
+            created_task,
+            event_kind="task.new",
+            actor=by,
+            summary=f"created {task_id} ({args.owner}): {title}",
+            details={"owner": args.owner},
+            root_dir=base_dir,
+        ),
+    )
     print(folder)
     return 0
 
 
 def cmd_set(args: argparse.Namespace) -> int:
-    with locked():
-        task = find_task(args.id)
+    base_dir = config.data_dir()
+    with locked(base_dir):
+        task = find_task(args.id, base_dir)
         old, new = task.status, args.status
         if old == new:
             raise SwarmError(f"{task.id} is already {new}")
@@ -231,17 +672,95 @@ def cmd_set(args: argparse.Namespace) -> int:
         task.meta["status"] = new
         task.log(by, note)
         task.save()
+    _mirror_to_db(
+        "task.set",
+        lambda db_mod: db_mod.mirror_task(
+            task,
+            event_kind="task.set",
+            actor=by,
+            summary=f"{task.id}: {old} -> {new}",
+            details={"old_status": old, "new_status": new},
+            root_dir=base_dir,
+        ),
+    )
     print(f"{task.id}: {old} -> {new}")
     return 0
 
 
 def cmd_verdict(args: argparse.Namespace) -> int:
-    with locked():
-        task = find_task(args.id)
+    base_dir = config.data_dir()
+    with locked(base_dir):
+        task = find_task(args.id, base_dir)
         add_verdict(task, args.by, args.text)
         task.log(args.by, "verdict added")
         task.save()
+    _mirror_to_db(
+        "task.verdict",
+        lambda db_mod: db_mod.mirror_task(
+            task,
+            event_kind="task.verdict",
+            actor=args.by,
+            summary=f"{task.id}: verdict added",
+            details={"verdict": one_line(args.text)},
+            root_dir=base_dir,
+        ),
+    )
     print(f"{task.id}: verdict added")
+    return 0
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    values = config.load()
+    allowed = owners(values)
+    if args.manager not in allowed:
+        raise SwarmError(f"unknown manager {args.manager}; allowed: {', '.join(allowed)}")
+    if args.max_bytes <= 0:
+        raise SwarmError("--max-bytes must be positive")
+    print(build_brief(args.manager, root_dir=config.data_dir(values), values=values, max_bytes=args.max_bytes))
+    return 0
+
+
+def cmd_friction(args: argparse.Namespace) -> int:
+    base_dir = config.data_dir()
+    if args.list:
+        if args.limit <= 0:
+            raise SwarmError("--limit must be positive")
+        entries = read_friction(base_dir)
+        if not entries:
+            print("No friction entries.")
+            return 0
+        for entry in entries[-args.limit :]:
+            print(f"[{entry['ts']}] ({entry['kind']}, {entry['source']}) {entry['message']}")
+        return 0
+    if not args.message or not args.message.strip():
+        raise SwarmError("friction message is required (or pass --list)")
+    if args.kind not in FRICTION_KINDS:
+        raise SwarmError(f"kind {args.kind!r} is not one of: {', '.join(FRICTION_KINDS)}")
+    source = scrub_secrets((args.source or os.environ.get("SWARM_AGENT") or "unknown").strip() or "unknown")
+    record = {
+        "ts": now_stamp(),
+        "source": source,
+        "kind": args.kind,
+        "message": scrub_secrets(args.message.strip()),
+    }
+    path = friction_path(base_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existed = path.exists()
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+    if not existed:
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o644)
+    _mirror_to_db("friction.add", lambda db_mod: db_mod.mirror_friction(record, root_dir=base_dir))
+    print(f"logged friction ({record['kind']}, {record['source']})")
+    return 0
+
+
+def cmd_metrics(args: argparse.Namespace) -> int:
+    if args.days <= 0:
+        raise SwarmError("--days must be positive")
+    log_dir = Path(args.log_dir).expanduser() if args.log_dir else None
+    print(build_metrics(days=args.days, root_dir=config.data_dir(), log_dir=log_dir))
     return 0
 
 
@@ -451,3 +970,21 @@ def register(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("check", help="validate task files (and checks other modules add)")
     p.add_argument("id", nargs="?", help="only folders whose name contains this")
     p.set_defaults(run=cmd_check)
+
+    p = sub.add_parser("brief", help="print a bounded <= 8 KB resume packet for a manager")
+    p.add_argument("manager", help="manager name")
+    p.add_argument("--max-bytes", type=int, default=BRIEF_MAX_BYTES, help="maximum UTF-8 byte budget (default 8192)")
+    p.set_defaults(run=cmd_brief)
+
+    p = sub.add_parser("friction", help="log or list secret-scrubbed swarm friction entries")
+    p.add_argument("message", nargs="?", help="friction note to record")
+    p.add_argument("--source", default="", help="agent or sender recording the friction")
+    p.add_argument("--kind", default="other", help=f"friction kind: {', '.join(FRICTION_KINDS)}")
+    p.add_argument("--list", action="store_true", help="print recent friction entries")
+    p.add_argument("--limit", type=int, default=20, help="maximum entries to print with --list")
+    p.set_defaults(run=cmd_friction)
+
+    p = sub.add_parser("metrics", help="print a deterministic Markdown metrics report")
+    p.add_argument("--days", type=int, default=7, help="lookback window in days (default 7)")
+    p.add_argument("--log-dir", help="folder holding routine.log and say.log (default <data_dir>/logs)")
+    p.set_defaults(run=cmd_metrics)

@@ -39,8 +39,9 @@
     "backend": "auto",
     "session": "tstack-routine",
     "interval_seconds": 60,
-    "morning_restart": "06:00",
-    "context_restart_percent": 60,
+    "morning_restart": false,
+    "restart_at": 80,
+    "early_restart_at": 85,
     "check_every_minutes": 10,
     "quiet_minutes": 10,
     "context_source": "auto",
@@ -49,7 +50,12 @@
     "question_regex": "Enter to select|Esc to cancel|Do you want to (proceed|make this edit|create)",
     "say_wait_minutes": 10,
     "herdr_notices": true,
-    "pilot_log": true,
+    "pilot_log": false,
+    "db_maintenance": true,
+    "memory_sync": true,
+    "backup_time": "03:00",
+    "backup_keep": 7,
+    "backup_dir": "",
     "scheduled_prompts": [],
     "disk_alert": {"enabled": true, "agent": "", "every_hours": 24},
     "night": {
@@ -66,6 +72,16 @@
       "report_to": "",
       "cwd": ""
     }
+  },
+  "memory": {
+    "db_path": "",
+    "rules_dirs": ["~/.claude/rules", "~/.cursor/rules"],
+    "claude_transcripts_dir": "~/.claude/projects",
+    "cursor_transcripts_dir": "~/.cursor/projects"
+  },
+  "inbox": {
+    "just_finished_hours": 48,
+    "aliases": {}
   },
   "slack": {
     "channel": "",

@@ -138,6 +138,13 @@ def cmd_reserve(args: argparse.Namespace) -> int:
             gpu.log_event("reserve", index, task.id, by, "reserve", expires=expires)
         text = ",".join(str(index) for index in chosen)
         gpu.note_on_task(task.id, by, f"reserved GPUs {text} until {expires[:16].replace('T', ' ')}")
+    tasks._mirror_to_db(
+        "gpu.reserve",
+        lambda db_mod: db_mod.mirror_gpu_reserve(
+            tasks.find_task(task.id), chosen, by=by, kind="reserve", pid=os.getpid(),
+            expires=expires, pane=gpu.pane_of(args.pane), root_dir=config.data_dir(values),
+        ),
+    )
     print(f"export CUDA_VISIBLE_DEVICES={text} CUDA_DEVICE_ORDER=PCI_BUS_ID")
     return 0
 
@@ -204,6 +211,13 @@ def cmd_release(args: argparse.Namespace) -> int:
             return 0
         text = ",".join(str(index) for index in released)
         gpu.note_on_task(task.id, by, f"released GPUs {text}")
+    tasks._mirror_to_db(
+        "gpu.release",
+        lambda db_mod: db_mod.mirror_gpu_release(
+            tasks.find_task(task.id), released, by=by, event_kind="gpu.release",
+            root_dir=config.data_dir(),
+        ),
+    )
     print(f"{task.id}: released GPUs {text}")
     return 0
 

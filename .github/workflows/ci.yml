@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "release/*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pytest
+        run: python -m pip install --upgrade pytest
+      - name: Run full test suite (including clean-room check)
+        run: python -m pytest tests -v
+      - name: Verify CLI help entry points
+        run: |
+          ./bin/swarm --help
+          ./bin/swarm db --help
+          ./bin/swarm inbox --help
+          ./bin/swarm memory --help
+          ./bin/swarm daemon --help
+          ./bin/swarm evolve --help
+      - name: Verify standalone memory_db.py (zero package imports)
+        run: |
+          tmp="$(mktemp -d)"
+          cp lib/tstack/memory_db.py "$tmp/memory_db.py"
+          (cd "$tmp" && python "$tmp/memory_db.py" --help)
+          rm -rf "$tmp"
+      - name: Verify installer dry-run
+        run: ./install.sh --dry-run

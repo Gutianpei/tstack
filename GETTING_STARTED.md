@@ -224,17 +224,20 @@ data disk, point `server.scratch_dir` and `server.ckpts_dir` at it, then run
 `swarm storage --write-rule` so agents see the new paths. Agents hold GPUs with
 `swarm run --task <id> --gpus 1 -- <command>`. Details: [docs/server.md](docs/server.md).
 
-### The routine (always-on loop)
+### The unified daemon (`swarm routine` / `swarm daemon`)
 
 ```bash
-swarm routine check           # each manager's state and context use
-swarm routine once --dry-run  # what one pass would do now
-swarm routine start           # background: tmux if installed, else nohup
+swarm daemon check            # each manager's state and context use
+swarm daemon once --dry-run   # what one pass would do now
+swarm daemon start            # background: tmux if installed, else nohup
 ```
 
-It restarts managers at 06:00 and when their context passes 60%, sends scheduled prompts, keeps
-herdr pop-ups and sidebar labels current, and raises a low-disk alert. It survives closing the
-terminal but not a reboot: run `swarm routine start` after logging in, or run it as a service:
+It restarts managers when context reaches 80% (turn-end early restart at 85%; daily morning
+restarts are optional via `routine.morning_restart`), refreshes `memory.db` and checkpoints SQLite
+hourly, verifies and backs up `swarm.db` nightly at 03:00, probes stale `run` GPU leases and
+manager transcript auth errors, sends scheduled prompts, keeps herdr pop-ups and sidebar labels
+current, and raises low-disk alerts. It survives closing the terminal but not a reboot: run
+`swarm daemon start` after logging in, or run it as a service:
 
 - **macOS:** a launchd agent in `~/Library/LaunchAgents/`.
 - **Linux:** a `systemd --user` unit, plus `loginctl enable-linger $USER` so it keeps running
@@ -289,16 +292,15 @@ keep-or-drop review and opens a task for it. Details and the launchd/systemd sam
 ## 7. Daily life
 
 - **Talk to managers, not workers.** Any manager, any time, in its `manager` tab or over Slack.
-- **Answer questions when they pop up.** Each one comes with a recommended answer; only its own
-  task waits.
-- **Look at the list.** `swarm list` shows questions waiting on you at the top. The `tasks` tab in
-  `overall` keeps it live.
-- **Managers restart, they don't compact.** The routine does it each morning and when context gets
-  heavy; by hand it is `swarm restart <name>`. The manager writes a handoff first and the fresh
-  session reads it.
-- **Keep the pilot log.** After the morning restart the routine asks the overall manager to add
-  today's row (five measures, such as how often you had to pass context by hand); over weeks
-  `swarm pilot-log show` tells you whether the swarm saves you time.
+- **Pull from `swarm inbox`.** Press `prefix+i` in herdr (or run `swarm inbox`) to see open
+  `needs-you` items and `JUST FINISHED` tasks with cached `result.md` snippets. Press `a` to mark
+  a finished task seen, or `Enter` (`swarm go <target>`) to jump directly into the agent's pane.
+- **Search everything with `memory.db`.** Run `swarm memory sync && swarm memory search "<topic>"`
+  to search your memory notes, swarm docs, rules, and Claude Code + Cursor transcripts.
+- **Managers restart, they don't compact.** The daemon does it when context gets heavy (80%/85%)
+  and on resume managers run `swarm brief <manager>` for a compact digest. By hand: `swarm restart <name>`.
+- **Measure operations deterministically.** Run `swarm metrics --days 7` for weekly task, restart,
+  messaging, and friction stats, or inspect `swarm.db` via `swarm sql "SELECT ..."`.
 - **Update the kit** with `git pull && ./install.sh`. Your settings, memory and tasks are kept.
 - **A separate test swarm:** `TSTACK_CONFIG=~/tstack-test.json swarm ...` with its own `data_dir`.
 

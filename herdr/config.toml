@@ -15,3 +15,11 @@ rows = [["state_icon", "workspace"], ["tab", "state_text"], ["$task"]]
 [ui.sidebar.spaces]
 # $tasks is the task counts the routine sets on each manager's workspace (e.g. "1 waiting · 2 running").
 rows = [["state_icon", "workspace"], ["branch", "git_status"], ["$tasks"]]
+
+[[keys.command]]
+# Open the read-only swarm inbox TUI popup from anywhere in herdr (`prefix+i`).
+key = "prefix+i"
+type = "popup"
+command = "swarm inbox"
+width = "85%"
+height = "85%"
