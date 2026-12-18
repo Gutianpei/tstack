@@ -23,6 +23,9 @@
     "managers": {},
     "max_workers": 4
   },
+  "models": {
+    "discover_cmd": []
+  },
   "server": {
     "scratch_dir": "",
     "ckpts_dir": "",

@@ -347,6 +347,33 @@ def summarize_needs_you(path: Path) -> str:
     return f"1 unnumbered note: {first}"
 
 
+def _brief_model_catalog(
+    cfg: Dict[str, Any],
+    base: Path,
+    max_bytes: int,
+    now: Optional[datetime] = None,
+) -> str:
+    """Load compact `## Model catalog` block from `models.py` fail-open."""
+    if max_bytes <= 0:
+        return ""
+    try:
+        models_mod = importlib.import_module(f"{__package__}.models")
+    except Exception:
+        return ""
+    try:
+        return str(
+            models_mod.format_brief_catalog(
+                cfg,
+                max_bytes=max_bytes,
+                root_dir=base,
+                now=now,
+            )
+            or ""
+        ).strip()
+    except Exception:
+        return ""
+
+
 def build_brief(
     manager: str,
     root_dir: Optional[Path] = None,
@@ -411,7 +438,14 @@ def build_brief(
         lines.append("- Done today: 0")
 
     needs_you_summary = summarize_needs_you(base / "needs-you" / f"{manager}.md")
-    lines.extend(["", "## Needs you", needs_you_summary, "", "## Handoff"])
+    lines.extend(["", "## Needs you", needs_you_summary])
+
+    catalog_budget = min(1200, max(256, max_bytes // 3))
+    catalog_block = _brief_model_catalog(cfg, base, catalog_budget, now=now)
+    if catalog_block:
+        lines.extend(["", catalog_block])
+
+    lines.extend(["", "## Handoff"])
 
     prefix = "\n".join(lines) + "\n"
     handoff_file = base / "handoffs" / f"{manager}.md"

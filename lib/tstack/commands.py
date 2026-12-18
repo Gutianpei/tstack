@@ -14,6 +14,8 @@ from . import night, routine
 
 from . import evolve
 
+from . import models
+
 from . import slack
 
 from . import upkeep
@@ -33,6 +35,8 @@ MODULES = [
     night,
 
     evolve,
+
+    models,
 
     slack,
 

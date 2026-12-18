@@ -146,6 +146,17 @@ def context_ceilings(values: Dict[str, Any]) -> Tuple[float, float]:
     return restart_at, early_at
 
 
+def manager_context_ceilings(name: str, values: Dict[str, Any]) -> Tuple[float, float]:
+    """Return `(restart_at, early_restart_at)` for `name`, honoring `models.json` overrides when present."""
+    models_mod = _import_optional("models")
+    if models_mod is not None:
+        with contextlib.suppress(Exception):
+            override = models_mod.context_ceilings_for(values, name, root_dir=config.data_dir(values))
+            if override is not None:
+                return float(override[0]), float(override[1])
+    return context_ceilings(values)
+
+
 def manager_names(values: Dict[str, Any]) -> List[str]:
     """Every manager, the overall manager last, so closing messages reach its fresh session."""
     overall = str(config.section("swarm", values).get("overall") or "overall")
@@ -855,8 +866,6 @@ def one_pass(state: Dict[str, Any], dry_run: bool = False, force_morning: bool =
         for name in names if name in live
     }
 
-    restart_at, early_restart_at = context_ceilings(values)
-
     # Which restarts become due.
     due: Dict[str, str] = state.setdefault("due", {})
     morning_at = morning_clock_value(routine)
@@ -881,11 +890,12 @@ def one_pass(state: Dict[str, Any], dry_run: bool = False, force_morning: bool =
     if check_due:
         state["last_check"] = stamp
         for name in names:
-            if name in skipped or restart_at <= 0:
+            mgr_restart_at, _ = manager_context_ceilings(name, values)
+            if name in skipped or mgr_restart_at <= 0:
                 continue
             used, source = context_percent(name, screens[name], values)
-            if used is not None and used >= restart_at:
-                due.setdefault(name, f"context {used:g}% (from {source}) is at least {restart_at:g}%")
+            if used is not None and used >= mgr_restart_at:
+                due.setdefault(name, f"context {used:g}% (from {source}) is at least {mgr_restart_at:g}%")
 
         if routine.get("db_maintenance", True):
             if dry_run:
@@ -959,16 +969,17 @@ def one_pass(state: Dict[str, Any], dry_run: bool = False, force_morning: bool =
         has_question = question_open(found, screens[name], values)
 
         early_ok = False
+        _, mgr_early_at = manager_context_ceilings(name, values)
         if (
             not others_first
             and reason != MORNING
-            and early_restart_at > 0
+            and mgr_early_at > 0
             and idle
             and not has_question
             and idle_durations.get(name, 0.0) >= EARLY_IDLE_SECONDS
         ):
             fresh_used, _ = context_percent(name, screens[name], values)
-            if fresh_used is not None and fresh_used >= early_restart_at:
+            if fresh_used is not None and fresh_used >= mgr_early_at:
                 early_ok = True
 
         if others_first:
@@ -1059,6 +1070,34 @@ def one_pass(state: Dict[str, Any], dry_run: bool = False, force_morning: bool =
                         out.append(f"self-evolve wake {wake['schedule_id']} -> {wake['owner']}")
                 except Exception as error:
                     out.append(f"self-evolve schedule check failed: {error!r}")
+        models_mod = _import_optional("models")
+        if models_mod is not None:
+            discover_cmd = []
+            with contextlib.suppress(Exception):
+                discover_cmd = models_mod.resolve_discover_cmd(values, root_dir=config.data_dir(values))
+            if discover_cmd:
+                if dry_run:
+                    say_line("hourly: would run daily model discovery if not checked today")
+                else:
+                    try:
+                        mres = models_mod.check_daily_models(
+                            values,
+                            root_dir=config.data_dir(values),
+                            now=now_dt if now_dt.tzinfo is not None else now_dt.astimezone(),
+                        )
+                        if mres is not None:
+                            if mres.get("baseline_seeded"):
+                                out.append(
+                                    f"models check: seeded baseline ({mres.get('total_families', 0)} families)"
+                                )
+                            else:
+                                out.append(
+                                    f"models check: {mres.get('total_families', 0)} families "
+                                    f"(+{len(mres.get('new_families') or [])} new, "
+                                    f"-{len(mres.get('removed_families') or [])} removed)"
+                                )
+                    except Exception as error:
+                        out.append(f"daily model discovery failed: {error!r}")
 
     if routine.get("db_maintenance", True):
         btime = str(routine.get("backup_time") or "03:00")
@@ -1309,6 +1348,12 @@ def cmd_routine(args: argparse.Namespace) -> int:
                     f"self-evolve: {eff} "
                     f"({len(ev_st['schedules'])} schedule(s), {wd['wedged_count']} wedged worker(s))"
                 )
+        models_mod = _import_optional("models")
+        if models_mod is not None:
+            with contextlib.suppress(Exception):
+                last_mcheck = models_mod.last_check_date(root_dir=config.data_dir(values))
+                if last_mcheck:
+                    print(f"Last model check: {last_mcheck}")
         background.tail(log_path(), 10)
     elif args.action == "logs":
         return background.tail(log_path(), args.lines, args.follow)
@@ -1354,7 +1399,8 @@ def cmd_check(values: Dict[str, Any]) -> int:
         notes = [why] if why else []
         if question_open(found, screen, values):
             notes.append("question dialog open")
-        if used is not None and restart_at > 0 and used >= restart_at:
+        mgr_restart_at, _ = manager_context_ceilings(name, values)
+        if used is not None and mgr_restart_at > 0 and used >= mgr_restart_at:
             notes.append("context over restart_at")
         if name in (state.get("due") or {}):
             notes.append(f"restart pending: {state['due'][name]}")

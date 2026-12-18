@@ -35,7 +35,7 @@ Every `swarm daemon ...` command is identical to `swarm routine ...`. Only one l
 |---|---|
 | `swarm daemon start` | Start the loop in the background (`tmux` or `nohup`, session `routine.session`) |
 | `swarm daemon stop` | Stop it, whichever backend started it |
-| `swarm daemon status` | Running state, `daemon_heartbeat`, last pass, morning restart config, pending restarts, nightly integrity/backup status, stale lease count, active outages, recent log |
+| `swarm daemon status` | Running state, `daemon_heartbeat`, last pass, morning restart config, pending restarts, nightly integrity/backup status, stale lease count, active outages, last model check date (if configured), recent log |
 | `swarm daemon logs [-n N] [-f]` | Tail `<data_dir>/logs/routine.log` |
 | `swarm daemon check` | Read-only table of manager status, context use, quiet time, and config validation |
 | `swarm daemon once [--dry-run] [--morning] [--hourly]` | Run one pass now; `--dry-run` changes nothing |
@@ -82,6 +82,11 @@ Every `interval_seconds` (default 60s):
    - **Opt-in `self-evolve.json` scheduled wakes:** active only when `<data_dir>/self-evolve.json`
      is enabled. Seeds a first-boot baseline so daemon restarts never trigger a burst, respects
      `max_concurrent_workers`, and wakes schedule owners via non-blocking `swarm say --background`.
+   - **Optional daily model discovery:** runs at most once per calendar day (tracked in `swarm.db`
+     `kv_meta['models.last_check_date']`) when `discover_cmd` is configured in `<data_dir>/models.json`
+     or `models.discover_cmd` in `config.json`. Diffs discovered model families against the saved
+     snapshot and appends new families to `<data_dir>/needs-you/overall.md` without overwriting
+     `## Settled` or `## Done` sections. Fail-open and disabled by default when `discover_cmd` is empty.
 6. **Nightly DB verify & backup (once per day after `backup_time`, default `03:00`):**
    - Runs `PRAGMA integrity_check` on `swarm.db`.
    - Performs an atomic `sqlite3.Connection.backup()` + `fsync` into `<data_dir>/backups/db/swarm-YYYYMMDD.db`

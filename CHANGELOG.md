@@ -2,6 +2,16 @@
 
 All notable changes to tstack are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Capability-Aware Model Catalog, Discovery, Telemetry, and Bounded Manager Self-Switch (`lib/tstack/models.py`):**
+  - Central `<data_dir>/models.json` registry with portable Claude Code defaults (`opus`, `sonnet`, `haiku`, honoring `agent.manager_model` and `agent.worker_model`) when absent, never overwriting an existing file.
+  - `swarm models`, `swarm models catalog [--compact] [--days N] [--json]`, and compact bounded `## Model catalog` injection into `swarm brief <manager>`.
+  - Pluggable CLI model discovery (`swarm models check [--dry-run] [--json]` plus optional once-per-day daemon hook in `routine.py` when `discover_cmd` is configured in `models.json` or `models.discover_cmd` in `config.json`), with family grouping, snapshot shrink/empty-output protection, and locked atomic updates to `needs-you/overall.md` preserving `## Settled` and `## Done` sections.
+  - Worker telemetry and miss tracking in `swarm.db`: `swarm start-worker --reason` emits fail-open `model.worker_start` events, `swarm models log-miss` records `model.worker_miss` events (with optional `--escalated-to`), and `swarm models stats [--days N] [--json]` aggregates starts, misses, miss rates, and manager switches.
+  - Bounded manager self-switch (`swarm models switch` and top-level alias `swarm model-switch`): enforces `manager.allowed`, blocks `restricted` / `no_self_switch` models unless explicitly enabled, enforces `self_switch_cooldown_hours` (default 24h, `--force` override), writes `models.json` atomically under an exclusive file lock, logs `model.manager_switch` in `swarm.db`, and applies on the manager's next restart (including optional per-manager/per-model context ceilings).
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

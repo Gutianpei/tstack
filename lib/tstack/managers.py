@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import agent, config, herdr
 from .messaging import say
@@ -27,6 +28,60 @@ WORKER_PROMPT = (
     "of {result_tpl}, then stop. If you hit a question only the user can answer, write it under Open issues "
     "in result.md and stop; your manager will ask the user."
 )
+
+
+def _models_module() -> Optional[Any]:
+    try:
+        return importlib.import_module(f"{__package__}.models")
+    except Exception:
+        return None
+
+
+def _manager_model(name: str, values: Dict[str, Any]) -> str:
+    models_mod = _models_module()
+    if models_mod is not None:
+        with contextlib.suppress(Exception):
+            chosen = models_mod.manager_model_for(values, name, root_dir=config.data_dir(values))
+            if chosen:
+                return str(chosen)
+    return agent.model_for("manager", values)
+
+
+def _worker_model(values: Dict[str, Any]) -> str:
+    models_mod = _models_module()
+    if models_mod is not None:
+        with contextlib.suppress(Exception):
+            chosen = models_mod.worker_model_for(values, root_dir=config.data_dir(values))
+            if chosen:
+                return str(chosen)
+    return agent.model_for("worker", values)
+
+
+def _record_worker_start_fail_open(
+    *,
+    model: str,
+    worker: str,
+    pane: str,
+    manager: str,
+    task: str,
+    reason: str,
+    root_dir: Path,
+) -> None:
+    models_mod = _models_module()
+    if models_mod is None:
+        return
+    try:
+        models_mod.record_worker_start(
+            model=model,
+            worker=worker,
+            pane=pane,
+            manager=manager,
+            task=task,
+            reason=reason,
+            root_dir=root_dir,
+        )
+    except Exception as error:
+        print(f"swarm: warning: worker start telemetry failed: {error}", file=sys.stderr)
 
 
 def manager_entry(name: str, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -92,7 +147,7 @@ def cmd_add_manager(args: argparse.Namespace) -> int:
         plan.append(f"write first handoff {handoff}")
     if not args.no_start:
         plan.append(f"create herdr workspace '{name}' (tabs: manager, workers{', tasks' if role == 'overall' else ''}) "
-                    f"and start {agent.kind(values)} ({agent.model_for('manager', values)}) as agent '{name}'")
+                    f"and start {agent.kind(values)} ({_manager_model(name, values)}) as agent '{name}'")
     print("Plan:\n" + "\n".join(f"  {index}. {line}" for index, line in enumerate(plan, 1)) if plan else "Nothing to do.")
     if args.dry_run:
         print("Dry run: nothing changed.")
@@ -172,7 +227,7 @@ def ensure_manager(name: str, values: Dict[str, Any]) -> List[str]:
         free = [str(pane["pane_id"]) for pane in panes if not pane.get("agent") and herdr.free_shell(str(pane["pane_id"]))]
         if not free:
             raise SwarmError(f"no free shell pane in {name}/{MANAGER_TAB}; open one and rerun `swarm up`")
-        herdr.start_agent(name, free[0], agent.model_for("manager", values), first_prompt(name, values))
+        herdr.start_agent(name, free[0], _manager_model(name, values), first_prompt(name, values))
         done.append(f"agent {name}")
     return done
 
@@ -205,7 +260,8 @@ def cmd_start_worker(args: argparse.Namespace) -> int:
     while f"{manager}-w{number}" in live or re.search(rf"\b{manager}-w{number}\b", mentioned):
         number += 1
     worker = f"{manager}-w{number}"
-    model = args.model or agent.model_for("worker", values)
+    model = args.model or _worker_model(values)
+    reason = str(getattr(args, "reason", "") or "").strip()
     cwd = str(Path(args.cwd).expanduser()) if args.cwd else placeholders(manager, entry, values)["CWD"]
     prompt = (Path(args.prompt_file).read_text().strip() if args.prompt_file else WORKER_PROMPT.format(
         worker=worker, manager=manager, task_md=task.folder / "task.md",
@@ -242,6 +298,15 @@ def cmd_start_worker(args: argparse.Namespace) -> int:
             pane = str(herdr.call("pane", "split", target, "--direction", direction, "--cwd", cwd, "--no-focus",
                                   *herdr.env_args())["pane"]["pane_id"])
     herdr.start_agent(worker, pane, model, prompt)
+    _record_worker_start_fail_open(
+        model=model,
+        worker=worker,
+        pane=pane,
+        manager=manager,
+        task=task.id,
+        reason=reason,
+        root_dir=config.data_dir(values),
+    )
     with contextlib.suppress(SwarmError):
         herdr.call("pane", "report-metadata", pane, "--source", "swarm", "--agent", agent.kind(values),
                    "--token", f"task={task.meta.get('title', task.id)[:40]}")
@@ -295,7 +360,7 @@ def cmd_restart(args: argparse.Namespace) -> int:
     herdr.prompt(name, agent.exit_command(values))
     if not herdr.wait_free_shell(pane, 60):
         raise SwarmError(f"{name} did not exit; pane {pane} left as it is")
-    herdr.start_agent(name, pane, agent.model_for("manager", values), first_prompt(name, values))
+    herdr.start_agent(name, pane, _manager_model(name, values), first_prompt(name, values))
     print(f"{name} restarted in pane {pane}")
     return 0
 
@@ -322,6 +387,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p.add_argument("manager")
     p.add_argument("--task", required=True)
     p.add_argument("--model")
+    p.add_argument("--reason", default="", help="short note on why this model/worker was chosen")
     p.add_argument("--cwd", help="folder the worker starts in, for example its git worktree")
     p.add_argument("--prompt-file")
     p.add_argument("--dry-run", action="store_true")

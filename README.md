@@ -150,7 +150,9 @@ Every command takes `-h`.
 | `swarm set <id> <status>` | `waiting-on-you` (`--question --recommend`), `done` (`result.md` + `--verdict`), `dropped` (`--reason`) |
 | `swarm verdict <id> "..." --by <name>` | Add a verdict line to a task |
 | `swarm list [--all] [--owner X] [--watch 30]` | Tasks by status, questions waiting on you on top |
-| `swarm brief <manager> [--max-bytes 8192]` | Bounded manager resume digest (handoff, active tasks, needs-you, GPUs) |
+| `swarm brief <manager> [--max-bytes 8192]` | Bounded manager resume digest (handoff, active tasks, needs-you, model catalog) |
+| `swarm models [catalog\|check\|switch\|stats\|log-miss]` | Capability-aware model catalog, pluggable CLI discovery, worker telemetry, and manager self-switch |
+| `swarm model-switch <manager> <slug> --reason "..."` | Alias for `swarm models switch` (bounded, cooldown-gated, applies on next restart) |
 | `swarm friction [MSG] [--source] [--kind] [--list]` | Log or list harness friction with automatic secret scrubbing |
 | `swarm metrics [--days 7]` | Deterministic operational metrics report (tasks, restarts, say, friction) |
 | `swarm inbox [--plain] [--view 1\|2\|3]` | Read-only curses TUI: Needs You + Just Finished, Agents & Tasks, GPUs & Friction |

@@ -51,6 +51,10 @@ DEFAULTS: Dict[str, Any] = {
         "managers": {},                  # written by `swarm add-manager`
         "max_workers": 4,
     },
+    # Capability-aware model registry and optional CLI discovery (lib/tstack/models.py).
+    "models": {
+        "discover_cmd": [],              # optional argv list (for example ["my-cli", "--list-models"])
+    },
     # Filled in by later modules; every section may be missing or empty.
     # Shared dev servers (server.py, docs/server.md).
     "server": {
@@ -155,7 +159,7 @@ DEFAULTS: Dict[str, Any] = {
 # Dotted keys that hold a path; get() returns them expanded.
 PATH_KEYS = {"workspace", "memory_dir", "data_dir", "bin_dir",
              "server.scratch_dir", "server.ckpts_dir", "server.worktree_root"}
-SECTIONS = ("agent", "swarm", "server", "routine", "memory", "inbox", "slack", "upkeep")
+SECTIONS = ("agent", "swarm", "models", "server", "routine", "memory", "inbox", "slack", "upkeep")
 # Dict values replaced whole instead of merged key by key.
 NO_MERGE = {"managers", "gpu_locks", "aliases"}
 

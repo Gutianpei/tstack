@@ -80,6 +80,9 @@ def test_bin_swarm_help_entrypoints() -> None:
                  ["go", "--help"], ["memory", "--help"], ["daemon", "--help"],
                  ["evolve", "--help"], ["evolve", "digest", "--help"], ["evolve", "status", "--help"],
                  ["evolve", "watchdog", "--help"], ["evolve", "trigger", "--help"],
+                 ["models", "--help"], ["models", "catalog", "--help"], ["models", "check", "--help"],
+                 ["models", "switch", "--help"], ["models", "stats", "--help"], ["models", "log-miss", "--help"],
+                 ["model-switch", "--help"],
                  ["brief", "--help"], ["friction", "--help"], ["metrics", "--help"]):
         proc = subprocess.run(
             [sys.executable, str(bin_swarm), *argv],

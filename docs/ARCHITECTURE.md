@@ -25,6 +25,7 @@ lib/tstack/
   background.py         run a swarm subcommand in the background: tmux or nohup backends
   routine.py            feature: unified daemon (`swarm routine` / `swarm daemon`) and pilot log (docs/routine.md)
   evolve.py             feature: opt-in self-evolution CLI, wedged-worker watchdog, and scheduled wakes (docs/routine.md)
+  models.py             feature: capability-aware model catalog, pluggable CLI discovery, telemetry, bounded manager self-switch
   night.py              feature: the night runner (docs/routine.md)
   slack.py              feature: the Slack bridge and its chat Transport (docs/slack.md)
   upkeep.py             feature: backup, restore, weekly review, inventory, suggest-managers, memory (docs/upkeep.md)
@@ -43,9 +44,10 @@ install.sh              idempotent installer (bash 3.2+), `--dry-run` to preview
 ```
 
 Dependencies point one way: `util` <- `config` <- `agent` <- `herdr` <- `tasks` <- `messaging`
-<- `managers`. Feature modules (`db`, `inbox`, `server`, `routine`, `night`, `slack`, `upkeep`)
+<- `managers`. Feature modules (`db`, `inbox`, `models`, `server`, `routine`, `evolve`, `night`, `slack`, `upkeep`)
 may import any core module; core modules never statically import a feature module (`tasks.py`
-reaches `db` fail-open via `importlib`, and `routine.py` reaches `db`, `memory_db`, `server`, and
+reaches `db` and `models` fail-open via `importlib`, `managers.py` reaches `models` fail-open via
+`importlib`, and `routine.py` reaches `db`, `memory_db`, `models`, `evolve`, `server`, and
 `slack` via `importlib`). `memory_db.py` has **zero** imports from `tstack` so it can be copied
 and run standalone on any machine with Python 3.9+.
 
@@ -80,6 +82,7 @@ missing key or section falls back to `config.DEFAULTS` (mirrored in `config.exam
 | top level | `user`, `workspace` (`~/work`), `memory_dir` (`~/tstack-memory`), `data_dir` (`~/tstack-data`), `bin_dir` (`~/.local/bin`) |
 | `agent` | `cmd` (`claude`), `herdr_kind` (`claude`), `manager_model`, `worker_model`, `model_flag`, `name_flag`, `extra_args`, `exit_command`, `idle_states`, `context_regex`, `context_reports`, `start_timeout_ms` |
 | `swarm` | `overall`, `managers` (written by `swarm add-manager`), `max_workers` |
+| `models` | `discover_cmd` (`[]` default; optional argv list for `swarm models check` and daily daemon discovery) |
 | `memory` | `db_path` (`""` = `<data_dir>/memory.db`), `rules_dirs`, `claude_transcripts_dir`, `cursor_transcripts_dir`; see [memory-and-inbox.md](memory-and-inbox.md) |
 | `inbox` | `just_finished_hours` (`48`), `aliases` (`{}` map of short alias -> agent/workspace name); see [memory-and-inbox.md](memory-and-inbox.md) |
 | `server` | `scratch_dir`, `ckpts_dir`, `worktree_root`, `gpu_backend`, `gpu_command`, `gpu_locks`, `gpu_busy_mib`, `reserve_max_hours`, `disk_min_free_gb`, `disk_paths`; see [server.md](server.md) |
