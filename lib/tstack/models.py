@@ -67,6 +67,8 @@ _SETTLED_PARAGRAPH_RE = re.compile(
     r"^(?:settled|done|answered|dropped)\b(?:[\s:\d(]|$)",
     re.IGNORECASE,
 )
+_NUMBERED_HEADING_RE = re.compile(r"^#{2,4}\s+(\d+)\.\s+")
+_NO_MERGE_KEYS: FrozenSet[str] = frozenset({"catalog", "per_manager", "per_model"})
 
 
 class SwarmModelsError(SwarmError):
@@ -151,10 +153,24 @@ def default_models_data(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if slug and slug not in allowed:
             allowed.append(slug)
 
-    restart_raw = routine_cfg.get("restart_at")
-    restart_at = int(restart_raw) if isinstance(restart_raw, (int, float)) and not isinstance(restart_raw, bool) else 80
+    raw_routine = values.get("routine") if isinstance(values.get("routine"), dict) else {}
+    if "restart_at" in raw_routine and raw_routine["restart_at"] is not None:
+        restart_raw = raw_routine["restart_at"]
+    elif "context_restart_percent" in raw_routine and raw_routine["context_restart_percent"] is not None:
+        restart_raw = raw_routine["context_restart_percent"]
+    else:
+        restart_raw = routine_cfg.get("restart_at", 80)
+    restart_at: Union[int, float] = (
+        restart_raw
+        if isinstance(restart_raw, (int, float)) and not isinstance(restart_raw, bool)
+        else 80
+    )
     early_raw = routine_cfg.get("early_restart_at")
-    early_at = int(early_raw) if isinstance(early_raw, (int, float)) and not isinstance(early_raw, bool) else 85
+    early_at: Union[int, float] = (
+        early_raw
+        if isinstance(early_raw, (int, float)) and not isinstance(early_raw, bool)
+        else 85
+    )
 
     catalog: Dict[str, Dict[str, Any]] = {}
     base_entries: Dict[str, Dict[str, Any]] = {
@@ -239,19 +255,36 @@ def default_models_data(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     }
 
 
-def load_models(
+def _deep_merge_models(
+    base: Mapping[str, Any], override: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Deep-merge partial `models.json` overrides over live `config.json`-derived defaults."""
+    merged = copy.deepcopy(dict(base))
+    for key, value in override.items():
+        if (
+            isinstance(value, Mapping)
+            and isinstance(merged.get(key), dict)
+            and key not in _NO_MERGE_KEYS
+        ):
+            merged[key] = _deep_merge_models(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _load_raw_models(
     cfg: Optional[Dict[str, Any]] = None,
     *,
     root_dir: Optional[Union[Path, str]] = None,
     models_file: Optional[Union[Path, str]] = None,
 ) -> Tuple[Dict[str, Any], Path, bool]:
-    """Load `models.json` if present, else synthesize clean defaults without writing to disk.
+    """Read raw `models.json` from disk without merging defaults.
 
-    Returns `(data, path, exists_on_disk)`.
+    Returns `(raw_data, path, exists_on_disk)`.
     """
     path = resolve_models_path(cfg, root_dir=root_dir, models_file=models_file)
     if not path.is_file():
-        return default_models_data(cfg), path, False
+        return {}, path, False
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -259,6 +292,24 @@ def load_models(
     if not isinstance(parsed, dict):
         raise SwarmModelsError(f"{path} must contain a JSON object")
     return parsed, path, True
+
+
+def load_models(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    root_dir: Optional[Union[Path, str]] = None,
+    models_file: Optional[Union[Path, str]] = None,
+) -> Tuple[Dict[str, Any], Path, bool]:
+    """Load `models.json` deep-merged over live `config.json` defaults, without writing to disk.
+
+    Returns `(data, path, exists_on_disk)`.
+    """
+    values = _load_cfg(cfg)
+    raw, path, exists = _load_raw_models(values, root_dir=root_dir, models_file=models_file)
+    defaults = default_models_data(values)
+    if not exists:
+        return defaults, path, False
+    return _deep_merge_models(defaults, raw), path, True
 
 
 def save_models_atomic(data: Mapping[str, Any], path: Path) -> Path:
@@ -364,14 +415,13 @@ def context_ceilings_for(
 ) -> Optional[Tuple[float, float]]:
     """Return `(restart_at, early_restart_at)` override from `models.json` if configured, else None."""
     values = _load_cfg(cfg)
-    path = resolve_models_path(values, root_dir=root_dir, models_file=models_file)
-    if not path.is_file():
-        return None
     try:
-        data, _, _ = load_models(values, root_dir=root_dir, models_file=models_file)
+        raw, _, exists = _load_raw_models(values, root_dir=root_dir, models_file=models_file)
     except SwarmModelsError:
         return None
-    mgr_cfg = data.get("manager")
+    if not exists:
+        return None
+    mgr_cfg = raw.get("manager")
     if not isinstance(mgr_cfg, Mapping):
         return None
     ceilings = mgr_cfg.get("context_ceilings")
@@ -394,7 +444,7 @@ def context_ceilings_for(
         return None
 
     routine_cfg = config.section("routine", values)
-    base_restart = float(routine_cfg.get("restart_at", 80) or 0)
+    base_restart = float(routine_cfg.get("restart_at", 80) if routine_cfg.get("restart_at") is not None else 80)
     base_early = float(routine_cfg.get("early_restart_at", 85) if routine_cfg.get("early_restart_at") is not None else 85)
 
     r_raw = chosen.get("restart_at")
@@ -878,6 +928,7 @@ def format_brief_catalog(
     days: int = 30,
     db_file: Optional[Union[Path, str]] = None,
     now: Optional[dt.datetime] = None,
+    include_telemetry: bool = False,
 ) -> str:
     """Return a compact, bounded (`<= max_bytes` UTF-8) `## Model catalog` block for `swarm brief`."""
     if max_bytes <= 0:
@@ -890,8 +941,10 @@ def format_brief_catalog(
     if not isinstance(catalog, dict) or not catalog:
         return ""
 
-    stats = _safe_query_model_stats(days=days, root_dir=root_dir, db_file=db_file, now=now)
-    by_model = stats.get("by_model") or {}
+    by_model: Dict[str, Any] = {}
+    if include_telemetry:
+        stats = _safe_query_model_stats(days=days, root_dir=root_dir, db_file=db_file, now=now)
+        by_model = stats.get("by_model") or {}
     routing_rule = build_routing_rule(data)
 
     entries: List[Tuple[str, str, str]] = []
@@ -1186,6 +1239,27 @@ def _max_item_number(lines: Sequence[str]) -> int:
     return max_num
 
 
+def _max_heading_number(lines: Sequence[str]) -> int:
+    """Return the highest numbered `## N.` heading across the entire file (ignoring fences)."""
+    max_num = 0
+    in_fence = False
+    fence_char = ""
+    for line in lines:
+        fm = db._FENCE_RE.match(line)
+        if fm:
+            if not in_fence:
+                in_fence = True
+                fence_char = fm.group(2)
+            elif fm.group(2) == fence_char and not fm.group(3).strip():
+                in_fence = False
+            continue
+        if not in_fence:
+            match = _NUMBERED_HEADING_RE.match(line)
+            if match:
+                max_num = max(max_num, int(match.group(1)))
+    return max_num
+
+
 def _strip_closed_placeholder(active_lines: List[str]) -> List[str]:
     if _max_item_number(active_lines) > 0:
         return active_lines
@@ -1242,7 +1316,7 @@ def append_discovery_needs_you(
         if not header_lines and not settled_prefix and not active_lines:
             header_lines = [f"# Needs you ({overall})"]
 
-        next_num = _max_item_number(active_lines) + 1
+        next_num = _max_heading_number(lines) + 1
         date_str = _now_aware(now).date().isoformat()
         added_families = [str(item["family"]) for item in to_add]
 
@@ -1647,7 +1721,7 @@ def _validate_switch_under_data(
     ref_now: dt.datetime,
     root_dir: Optional[Union[Path, str]],
     db_file: Optional[Union[Path, str]],
-) -> Tuple[Dict[str, Any], str]:
+) -> Tuple[Dict[str, Any], str, bool]:
     manager_cfg = data.get("manager")
     if not isinstance(manager_cfg, dict):
         raise SwarmModelsError(f"{models_path} has no object 'manager' section")
@@ -1677,6 +1751,11 @@ def _validate_switch_under_data(
             "and manager.allow_restricted_self_switch is false"
         )
 
+    per_manager = manager_cfg.get("per_manager") if isinstance(manager_cfg.get("per_manager"), Mapping) else {}
+    old_model = str(per_manager.get(mgr) or manager_cfg.get("default") or "")
+    if old_model == new_slug:
+        return manager_cfg, old_model, True
+
     cooldown_raw = manager_cfg.get("self_switch_cooldown_hours", DEFAULT_COOLDOWN_HOURS)
     try:
         cooldown_hours = float(cooldown_raw)
@@ -1698,9 +1777,7 @@ def _validate_switch_under_data(
                 f"({remaining_h:.1f}h remaining; pass --force to override)"
             )
 
-    per_manager = manager_cfg.get("per_manager") if isinstance(manager_cfg.get("per_manager"), Mapping) else {}
-    old_model = str(per_manager.get(mgr) or manager_cfg.get("default") or "")
-    return manager_cfg, old_model
+    return manager_cfg, old_model, False
 
 
 def switch_manager_model(
@@ -1742,7 +1819,7 @@ def switch_manager_model(
 
     if dry_run:
         data, _, _ = load_models(values, root_dir=root_dir, models_file=models_file)
-        _, old_model = _validate_switch_under_data(
+        _, old_model, _ = _validate_switch_under_data(
             mgr,
             new_slug,
             data=data,
@@ -1759,32 +1836,58 @@ def switch_manager_model(
             "reason": why,
             "forced": bool(force),
             "dry_run": True,
+            "changed": False,
             "models_file": str(models_path),
         }
 
     lock_path = models_path.parent / ".models.json.lock"
     with _file_lock(lock_path):
-        data, _, _ = load_models(values, root_dir=root_dir, models_file=models_file)
-        manager_cfg, old_model = _validate_switch_under_data(
+        raw, _, exists = _load_raw_models(values, root_dir=root_dir, models_file=models_file)
+        defaults = default_models_data(values)
+        merged = _deep_merge_models(defaults, raw) if exists else defaults
+        _, old_model, is_noop = _validate_switch_under_data(
             mgr,
             new_slug,
-            data=data,
+            data=merged,
             models_path=models_path,
             force=force,
             ref_now=ref_now,
             root_dir=db_root,
             db_file=db_file,
         )
+        if is_noop:
+            return {
+                "manager": mgr,
+                "old_model": old_model,
+                "new_model": new_slug,
+                "reason": why,
+                "forced": bool(force),
+                "dry_run": False,
+                "changed": False,
+                "models_file": str(models_path),
+            }
 
-        per_manager = dict(manager_cfg.get("per_manager") or {})
-        per_manager[mgr] = new_slug
-        manager_cfg["per_manager"] = per_manager
-        data["manager"] = manager_cfg
-        data["updated"] = (
-            f"{ref_now.strftime('%Y-%m-%d %H:%M')} by {mgr} "
-            f"(self-switch {mgr}: {old_model or 'default'} to {new_slug}; {why[:120]})"
-        )
-        save_models_atomic(data, models_path)
+        raw_mgr_existing = raw.get("manager")
+        if raw_mgr_existing is None:
+            raw_mgr: Dict[str, Any] = {}
+        elif isinstance(raw_mgr_existing, dict):
+            raw_mgr = dict(raw_mgr_existing)
+        else:
+            raise SwarmModelsError(f"{models_path} has no object 'manager' section")
+
+        raw_pm_existing = raw_mgr.get("per_manager")
+        if raw_pm_existing is None:
+            raw_per_manager: Dict[str, Any] = {}
+        elif isinstance(raw_pm_existing, dict):
+            raw_per_manager = dict(raw_pm_existing)
+        else:
+            raise SwarmModelsError(f"{models_path} has no object 'manager.per_manager' section")
+
+        raw_per_manager[mgr] = new_slug
+        raw_mgr["per_manager"] = raw_per_manager
+        updated_raw = dict(raw)
+        updated_raw["manager"] = raw_mgr
+        save_models_atomic(updated_raw, models_path)
 
         stamp = ref_now.isoformat(timespec="seconds")
         conn = db.connect(db_root, db_file=db_file)
@@ -1814,6 +1917,7 @@ def switch_manager_model(
         "reason": why,
         "forced": bool(force),
         "dry_run": False,
+        "changed": True,
         "models_file": str(models_path),
     }
 
@@ -1989,9 +2093,17 @@ def cmd_model_switch(args: argparse.Namespace) -> int:
         return 0
     old_m = res["old_model"] or "default"
     if res["dry_run"]:
+        if res["old_model"] == res["new_model"]:
+            print(f"[dry-run] No change: {res['manager']} already resolves to {res['new_model']}.")
+        else:
+            print(
+                f"[dry-run] Would switch {res['manager']} model: {old_m} to {res['new_model']} "
+                f"(reason: {res['reason']})."
+            )
+    elif not res.get("changed", True):
         print(
-            f"[dry-run] Would switch {res['manager']} model: {old_m} to {res['new_model']} "
-            f"(reason: {res['reason']})."
+            f"No change: {res['manager']} already resolves to {res['new_model']} "
+            "(models.json unchanged; no cooldown started)."
         )
     else:
         print(

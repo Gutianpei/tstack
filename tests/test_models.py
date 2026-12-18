@@ -512,35 +512,39 @@ def test_switch_bootstraps_missing_models_json_and_respects_no_self_switch(
     mpath = data_dir / "models.json"
     assert not mpath.exists()
 
-    # Switching when models.json does not exist seeds it from defaults cleanly.
+    # Switching when models.json does not exist writes a minimal override file only.
     res = models.switch_manager_model("backend", "sonnet", reason="bootstrap test", root_dir=data_dir)
     assert res["new_model"] == "sonnet"
+    assert res["changed"] is True
     assert mpath.is_file()
     saved = json.loads(mpath.read_text(encoding="utf-8"))
-    assert saved["manager"]["per_manager"]["backend"] == "sonnet"
+    assert saved == {"manager": {"per_manager": {"backend": "sonnet"}}}
 
     # `no_self_switch: true` blocks switching unless `allow_restricted_self_switch: true`.
-    saved["manager"]["allowed"].append("preview-guarded")
-    saved["catalog"]["preview-guarded"] = {
+    custom = models.default_models_data(config.load())
+    custom["manager"]["per_manager"]["backend"] = "sonnet"
+    custom["manager"]["allowed"].append("preview-guarded")
+    custom["catalog"]["preview-guarded"] = {
         "role": "preview",
         "cost": "high",
         "strengths": "Guarded",
         "caveats": "",
         "no_self_switch": True,
     }
-    models.save_models_atomic(saved, mpath)
+    models.save_models_atomic(custom, mpath)
 
     with pytest.raises(models.SwarmModelsError, match="marked restricted"):
         models.switch_manager_model(
             "backend", "preview-guarded", reason="test", force=True, root_dir=data_dir
         )
 
-    saved["manager"]["allow_restricted_self_switch"] = True
-    models.save_models_atomic(saved, mpath)
+    custom["manager"]["allow_restricted_self_switch"] = True
+    models.save_models_atomic(custom, mpath)
     allowed_res = models.switch_manager_model(
         "backend", "preview-guarded", reason="explicitly enabled", force=True, root_dir=data_dir
     )
     assert allowed_res["new_model"] == "preview-guarded"
+    assert allowed_res["changed"] is True
 
 
 def test_ensure_manager_and_restart_use_per_manager_model(
@@ -615,4 +619,180 @@ def test_needs_you_replaces_closed_placeholder_before_settled(tmp_path: Path) ->
     text = ny_path.read_text(encoding="utf-8")
     assert "Nothing needs you right now." not in text
     assert text.index("## 1. New CLI model family: `fresh-model`") < text.index("## Settled")
+
+
+# --- 7. Regression tests: minimal switch, partial models.json, tight brief, nits -
+
+
+def test_first_switch_does_not_freeze_live_config_settings(
+    tstack_env: Dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir = tstack_env["data_dir"]
+    mpath = data_dir / "models.json"
+    assert not mpath.exists()
+
+    # First switch with no prior models.json writes ONLY manager.per_manager override.
+    assert cli.main(["model-switch", "backend", "sonnet", "--reason", "test", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["changed"] is True
+    assert payload["new_model"] == "sonnet"
+    assert json.loads(mpath.read_text(encoding="utf-8")) == {
+        "manager": {"per_manager": {"backend": "sonnet"}}
+    }
+
+    # Edit config.json after the first switch; un-overridden settings must stay live.
+    discover_script = tmp_path / "live-discover.py"
+    discover_cmd = _write_discover_script(discover_script, "opus - Opus\nsonnet - Sonnet\n")
+    raw_cfg = json.loads(tstack_env["config"].read_text(encoding="utf-8"))
+    raw_cfg["agent"] = {"manager_model": "custom-mgr", "worker_model": "custom-wrk"}
+    raw_cfg["routine"] = {"restart_at": 72, "early_restart_at": 79}
+    raw_cfg["models"] = {"discover_cmd": discover_cmd}
+    tstack_env["config"].write_text(json.dumps(raw_cfg, indent=2) + "\n", encoding="utf-8")
+
+    live_cfg = config.load()
+    assert models.manager_model_for(live_cfg, "backend", root_dir=data_dir) == "sonnet"
+    assert models.manager_model_for(live_cfg, "overall", root_dir=data_dir) == "custom-mgr"
+    assert models.worker_model_for(live_cfg, tier="default", root_dir=data_dir) == "custom-wrk"
+    assert models.worker_model_for(live_cfg, tier="hard", root_dir=data_dir) == "custom-mgr"
+    assert models.worker_model_for(live_cfg, tier="fast", root_dir=data_dir) == "haiku"
+    assert models.context_ceilings_for(live_cfg, "overall", root_dir=data_dir) is None
+    assert models.context_ceilings_for(live_cfg, "backend", root_dir=data_dir) is None
+    assert routine.manager_context_ceilings("overall", live_cfg) == (72.0, 79.0)
+    assert routine.manager_context_ceilings("backend", live_cfg) == (72.0, 79.0)
+    assert models.resolve_discover_cmd(live_cfg, root_dir=data_dir) == discover_cmd
+
+
+def test_partial_models_json_with_only_discover_cmd_supports_catalog_and_switch(
+    tstack_env: Dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir = tstack_env["data_dir"]
+    mpath = data_dir / "models.json"
+    discover_cmd = _write_discover_script(tmp_path / "d.py", "opus - Opus\nsonnet - Sonnet\n")
+    mpath.write_text(json.dumps({"discover_cmd": discover_cmd}, indent=2) + "\n", encoding="utf-8")
+
+    # Catalog inherits defaults cleanly when models.json only sets discover_cmd.
+    assert cli.main(["models", "catalog"]) == 0
+    cat_out = capsys.readouterr().out
+    assert "`opus`" in cat_out
+    assert "`sonnet`" in cat_out
+    assert "No catalog entries found." not in cat_out
+
+    assert cli.main(["models", "catalog", "--compact"]) == 0
+    compact_out = capsys.readouterr().out
+    assert "`opus`" in compact_out
+    assert "Routing:" in compact_out
+
+    # Self-switch inherits manager.allowed from live config and keeps models.json minimal.
+    assert cli.main(["model-switch", "backend", "sonnet", "--reason", "partial file", "--json"]) == 0
+    sw = json.loads(capsys.readouterr().out)
+    assert sw["changed"] is True
+    assert sw["new_model"] == "sonnet"
+    persisted = json.loads(mpath.read_text(encoding="utf-8"))
+    assert persisted == {
+        "discover_cmd": discover_cmd,
+        "manager": {"per_manager": {"backend": "sonnet"}},
+    }
+
+
+def test_brief_tight_budgets_preserve_handoff_and_standard_includes_catalog(
+    tstack_env: Dict[str, Path],
+) -> None:
+    data_dir = tstack_env["data_dir"]
+    assert cli.main(["init"]) == 0
+    (data_dir / "handoffs" / "backend.md").write_text(
+        "# Backend handoff\n\nLive state: indexing shards.\n" + ("details " * 400),
+        encoding="utf-8",
+    )
+
+    brief_400 = tasks.build_brief("backend", root_dir=data_dir, max_bytes=400)
+    assert len(brief_400.encode("utf-8")) <= 400
+    assert "## Handoff" in brief_400
+    assert "Backend handoff" in brief_400
+    assert "## Model catalog" not in brief_400
+
+    brief_512 = tasks.build_brief("backend", root_dir=data_dir, max_bytes=512)
+    assert len(brief_512.encode("utf-8")) <= 512
+    assert "## Handoff" in brief_512
+    assert "Backend handoff" in brief_512
+    assert "Live state: indexing shards." in brief_512
+    assert "## Model catalog" not in brief_512
+
+    brief_8192 = tasks.build_brief("backend", root_dir=data_dir, max_bytes=8192)
+    assert len(brief_8192.encode("utf-8")) <= 8192
+    assert "## Model catalog" in brief_8192
+    assert "## Handoff" in brief_8192
+    assert "Backend handoff" in brief_8192
+
+
+def test_switch_noop_skips_write_event_and_cooldown(
+    tstack_env: Dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir = tstack_env["data_dir"]
+    mpath = data_dir / "models.json"
+    t0 = dt.datetime(2026, 12, 17, 10, 0, 0).astimezone()
+
+    # Backend already resolves to default `opus` -> no-op, no file write, no event, no cooldown.
+    noop = models.switch_manager_model(
+        "backend", "opus", reason="confirm opus", root_dir=data_dir, now=t0
+    )
+    assert noop["changed"] is False
+    assert noop["old_model"] == "opus"
+    assert noop["new_model"] == "opus"
+    assert not mpath.exists()
+    assert not (data_dir / "swarm.db").exists()
+
+    # Immediate real switch succeeds because the no-op did not start a 24h cooldown.
+    real = models.switch_manager_model(
+        "backend", "sonnet", reason="triage sprint", root_dir=data_dir, now=t0 + dt.timedelta(minutes=5)
+    )
+    assert real["changed"] is True
+    assert len(db.query_events(kind="model.manager_switch", root_dir=data_dir)) == 1
+
+    # Repeating the active model during cooldown is still a clean no-op with no extra event.
+    assert cli.main(["model-switch", "backend", "sonnet", "--reason", "stay on sonnet", "--json"]) == 0
+    repeat = json.loads(capsys.readouterr().out)
+    assert repeat["changed"] is False
+    assert len(db.query_events(kind="model.manager_switch", root_dir=data_dir)) == 1
+
+
+def test_needs_you_numbering_avoids_collision_with_settled_headings(tmp_path: Path) -> None:
+    ny_path = tmp_path / "needs-you" / "overall.md"
+    ny_path.parent.mkdir(parents=True, exist_ok=True)
+    ny_path.write_text(
+        "# Needs you (overall)\n\n"
+        "## 1. Active question\n\n"
+        "- Pick option A or B.\n\n"
+        "## Settled\n\n"
+        "## 2. Settled earlier\n\n"
+        "- Already decided.\n\n"
+        "## 5. Older settled decision\n\n"
+        "- Closed.\n",
+        encoding="utf-8",
+    )
+    updated, added = models.append_discovery_needs_you(
+        tmp_path,
+        [{"family": "new-fam", "sample_label": "New Fam", "slugs": ["new-fam"]}],
+        now=dt.datetime(2026, 12, 17, 12, 0, 0).astimezone(),
+    )
+    assert updated is True
+    assert added == ["new-fam"]
+    text = ny_path.read_text(encoding="utf-8")
+    assert "## 6. New CLI model family: `new-fam`" in text
+    assert text.index("## 1. Active question") < text.index("## 6. New CLI model family: `new-fam`") < text.index("## Settled")
+
+
+def test_brief_does_not_call_query_model_stats(
+    tstack_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tstack_env["data_dir"]
+    assert cli.main(["init"]) == 0
+    (data_dir / "handoffs" / "backend.md").write_text("# Backend handoff\n\nReady.\n", encoding="utf-8")
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("swarm brief must not scan swarm.db via query_model_stats")
+
+    monkeypatch.setattr(models, "query_model_stats", _boom)
+    brief = tasks.build_brief("backend", root_dir=data_dir, max_bytes=8192)
+    assert "## Model catalog" in brief
+    assert "Backend handoff" in brief
 

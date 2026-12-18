@@ -367,6 +367,7 @@ def _brief_model_catalog(
                 max_bytes=max_bytes,
                 root_dir=base,
                 now=now,
+                include_telemetry=False,
             )
             or ""
         ).strip()
@@ -440,19 +441,24 @@ def build_brief(
     needs_you_summary = summarize_needs_you(base / "needs-you" / f"{manager}.md")
     lines.extend(["", "## Needs you", needs_you_summary])
 
-    catalog_budget = min(1200, max(256, max_bytes // 3))
-    catalog_block = _brief_model_catalog(cfg, base, catalog_budget, now=now)
-    if catalog_block:
-        lines.extend(["", catalog_block])
-
-    lines.extend(["", "## Handoff"])
-
-    prefix = "\n".join(lines) + "\n"
     handoff_file = base / "handoffs" / f"{manager}.md"
     handoff_text = handoff_file.read_text(encoding="utf-8", errors="replace").strip() if handoff_file.is_file() else ""
     if not handoff_text:
         handoff_text = "(none)"
 
+    # Reserve space for `## Handoff` and its body before spending bytes on `## Model catalog`.
+    base_with_handoff_bytes = len(("\n".join(lines) + "\n\n## Handoff\n").encode("utf-8"))
+    handoff_reserve = min(len(handoff_text.encode("utf-8")), max(256, max_bytes // 3))
+    catalog_headroom = max_bytes - base_with_handoff_bytes - handoff_reserve - 2
+    catalog_budget = min(1200, max_bytes // 3, catalog_headroom)
+    if catalog_budget >= 256:
+        catalog_block = _brief_model_catalog(cfg, base, catalog_budget, now=now)
+        if catalog_block:
+            lines.extend(["", catalog_block])
+
+    lines.extend(["", "## Handoff"])
+
+    prefix = "\n".join(lines) + "\n"
     note = f"\n\n... [truncated to fit {max_bytes}-byte brief budget]"
     prefix_bytes = len(prefix.encode("utf-8"))
     if prefix_bytes >= max_bytes:
