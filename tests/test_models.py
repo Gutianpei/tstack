@@ -781,6 +781,28 @@ def test_needs_you_numbering_avoids_collision_with_settled_headings(tmp_path: Pa
     assert text.index("## 1. Active question") < text.index("## 6. New CLI model family: `new-fam`") < text.index("## Settled")
 
 
+def test_needs_you_numbering_respects_plain_numbered_items(tmp_path: Path) -> None:
+    ny_path = tmp_path / "needs-you" / "overall.md"
+    ny_path.parent.mkdir(parents=True, exist_ok=True)
+    ny_path.write_text(
+        "# Needs you (overall)\n\n"
+        "1. Approve the deploy plan?\n"
+        "2. Pick a dataset split.\n",
+        encoding="utf-8",
+    )
+    updated, added = models.append_discovery_needs_you(
+        tmp_path,
+        [{"family": "plain-fam", "sample_label": "Plain Fam", "slugs": ["plain-fam"]}],
+        now=dt.datetime(2026, 12, 17, 12, 0, 0).astimezone(),
+    )
+    assert updated is True
+    assert added == ["plain-fam"]
+    text = ny_path.read_text(encoding="utf-8")
+    assert "## 3. New CLI model family: `plain-fam`" in text
+    parsed = db.parse_needs_you_file(ny_path)
+    assert [item["item_index"] for item in parsed] == [1, 2, 3]
+
+
 def test_brief_does_not_call_query_model_stats(
     tstack_env: Dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:

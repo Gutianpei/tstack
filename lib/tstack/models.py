@@ -67,7 +67,6 @@ _SETTLED_PARAGRAPH_RE = re.compile(
     r"^(?:settled|done|answered|dropped)\b(?:[\s:\d(]|$)",
     re.IGNORECASE,
 )
-_NUMBERED_HEADING_RE = re.compile(r"^#{2,4}\s+(\d+)\.\s+")
 _NO_MERGE_KEYS: FrozenSet[str] = frozenset({"catalog", "per_manager", "per_model"})
 
 
@@ -1239,27 +1238,6 @@ def _max_item_number(lines: Sequence[str]) -> int:
     return max_num
 
 
-def _max_heading_number(lines: Sequence[str]) -> int:
-    """Return the highest numbered `## N.` heading across the entire file (ignoring fences)."""
-    max_num = 0
-    in_fence = False
-    fence_char = ""
-    for line in lines:
-        fm = db._FENCE_RE.match(line)
-        if fm:
-            if not in_fence:
-                in_fence = True
-                fence_char = fm.group(2)
-            elif fm.group(2) == fence_char and not fm.group(3).strip():
-                in_fence = False
-            continue
-        if not in_fence:
-            match = _NUMBERED_HEADING_RE.match(line)
-            if match:
-                max_num = max(max_num, int(match.group(1)))
-    return max_num
-
-
 def _strip_closed_placeholder(active_lines: List[str]) -> List[str]:
     if _max_item_number(active_lines) > 0:
         return active_lines
@@ -1316,7 +1294,7 @@ def append_discovery_needs_you(
         if not header_lines and not settled_prefix and not active_lines:
             header_lines = [f"# Needs you ({overall})"]
 
-        next_num = _max_heading_number(lines) + 1
+        next_num = _max_item_number(lines) + 1
         date_str = _now_aware(now).date().isoformat()
         added_families = [str(item["family"]) for item in to_add]
 
